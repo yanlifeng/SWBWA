@@ -347,9 +347,9 @@ struct swbwa_mpi_decoder {
         if (const char *setting = std::getenv("SWBWA_GZIP_GAP_REPAIR_LIMIT")) {
             char *end = nullptr;
             errno = 0;
-            const unsigned long value = std::strtoul(setting, &end, 10);
-            if (errno || !*setting || *end || value > 8)
-                throw std::runtime_error("gzip gap repair limit must be 0..8");
+            const long value = std::strtol(setting, &end, 10);
+            if (errno || end == setting || *end || value < 0 || value > 64)
+                throw std::runtime_error("gzip gap repair limit must be 0..64");
             gap_repair_limit = unsigned(value);
         }
         if (const char *setting = std::getenv("SWBWA_GZIP_PARALLEL_HISTORY")) {

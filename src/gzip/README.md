@@ -270,7 +270,12 @@ gap, using the exact start bit established by the preceding job. The repair
 starts with history markers, not an invented dictionary; the existing ordered
 dictionary propagation and RESOLVE provide the actual bytes. No extra input
 read or symbol-buffer allocation is required. `SWBWA_GZIP_GAP_REPAIR_LIMIT`
-selects 0..8 repairs per epoch (default 8, 0 disables). All ranks must agree.
+sets a shared budget of 0..64 repair attempts across all ranks per decoder
+epoch (default 8, 0 disables). All ranks must agree.
+Larger budgets can retain more of a wide speculative job grid instead of
+repeating its uncommitted suffix in the next epoch. Each repair still requires
+coordination, so compare end-to-end time as well as accepted/discarded jobs;
+more repairs do not unconditionally improve throughput.
 If a repair needs more output capacity, only the old proven prefix is committed;
 normal next-epoch anchor growth still handles long blocks. CRC/ISIZE checks are
 unchanged. `repair.total_s` is inclusive of backend/MPI time, not an extra phase

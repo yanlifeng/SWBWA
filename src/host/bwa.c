@@ -30,6 +30,7 @@
 #include <assert.h>
 #include "bntseq.h"
 #include "bwa.h"
+#include "swbwa_io.h"
 #include "ksw.h"
 #include "utils.h"
 #include "kstring.h"
@@ -255,13 +256,13 @@ char *bwa_idx_infer_prefix(const char *hint)
 	prefix = malloc(l_hint + 3 + 4 + 1);
 	strcpy(prefix, hint);
 	strcpy(prefix + l_hint, ".64.bwt");
-	if ((fp = fopen(prefix, "rb")) != 0) {
+	if ((fp = swbwa_io_fopen(prefix, "rb")) != 0) {
 		fclose(fp);
 		prefix[l_hint + 3] = 0;
 		return prefix;
 	} else {
 		strcpy(prefix + l_hint, ".bwt");
-		if ((fp = fopen(prefix, "rb")) == 0) {
+		if ((fp = swbwa_io_fopen(prefix, "rb")) == 0) {
 			free(prefix);
 			return 0;
 		} else {

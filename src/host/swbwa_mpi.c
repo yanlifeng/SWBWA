@@ -1,5 +1,6 @@
 #include "swbwa_config.h"
 #include "swbwa_mpi.h"
+#include "swbwa_io.h"
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
 #include "swbwa_output.h"
 #endif
@@ -261,7 +262,7 @@ static int64_t fastq_file_size(const char *path)
 {
     struct stat st;
 
-    if (stat(path, &st) != 0) {
+    if (swbwa_io_stat(path, &st) != 0) {
         fprintf(stderr, "[E::FASTQ input] cannot stat '%s': %s\n",
                 path, strerror(errno));
         return -1;

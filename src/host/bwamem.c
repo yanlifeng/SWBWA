@@ -1249,6 +1249,7 @@ typedef struct {
 	bseq1_t *seqs;
 	mem_alnreg_v *regs;
 	int64_t n_processed;
+	int packed_sam;
 } worker_t;
 
 static void worker1(void *data, int i, int tid)
@@ -1772,7 +1773,9 @@ static void *swbwa_allocate_cross_segments(void)
     if (dest_ == NULL)
         err_fatal(__func__, "failed to allocate CPE text segment buffer: bytes=%lu", len_);
     void *dest = (void*)(((unsigned long)dest_ + 4095) & (~4095ul));
-    if (!swbwa_cross_text_fits((uintptr_t)dest, swbwa_cpe_text_size)) {
+    /* The HADA client changes heap placement. Preserve all linked short-PC
+     * bits for both backends in this build, even when the text itself fits. */
+    if (SWBWA_ENABLE_HADA || !swbwa_cross_text_fits((uintptr_t)dest, swbwa_cpe_text_size)) {
         void *aligned = malloc(len + SWBWA_CROSS_PC_BYTES - 1);
         if (aligned == NULL)
             err_fatal(__func__, "failed to allocate aligned CPE text segment buffer");
@@ -1998,6 +2001,7 @@ typedef struct {
     size_t sums[SWBWA_HOST_MPE_THREADS], offsets[SWBWA_HOST_MPE_THREADS];
     int errors[SWBWA_HOST_MPE_THREADS];
     int reads;
+    size_t slack;
 } sam_layout_t;
 
 static void measure_sam_layout(void *opaque, int worker, int workers)
@@ -2008,11 +2012,11 @@ static void measure_sam_layout(void *opaque, int worker, int workers)
     size_t sum = 0, i;
     for (i = begin; i < end; ++i) {
         int length = task->lengths[i];
-        if (length < 0 || sum > SIZE_MAX - (size_t)length - SWBWA_SAM_RECORD_SLACK_BYTES) {
+        if (length < 0 || sum > SIZE_MAX - (size_t)length - task->slack) {
             task->errors[worker] = 1;
             return;
         }
-        sum += (size_t)length + SWBWA_SAM_RECORD_SLACK_BYTES;
+        sum += (size_t)length + task->slack;
     }
     task->sums[worker] = sum;
 }
@@ -2026,9 +2030,9 @@ static void assign_sam_layout(void *opaque, int worker, int workers)
     for (i = begin; i < end; ++i) {
         task->seqs[i].sam = task->buffer + pos;
 #if !SWBWA_HOST_PREP_CPE_TERMINATORS
-        task->seqs[i].sam[task->lengths[i]] = '\0';
+        if (task->slack) task->seqs[i].sam[task->lengths[i]] = '\0';
 #endif
-        pos += (size_t)task->lengths[i] + SWBWA_SAM_RECORD_SLACK_BYTES;
+        pos += (size_t)task->lengths[i] + task->slack;
     }
 }
 #endif
@@ -2307,7 +2311,7 @@ void swbwa_codec_runtime_report(FILE *stream)
 
 void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntseq_t *bns, const uint8_t *pac, int64_t n_processed, int *n2, bseq1_t **seqs2,
                              char* block_buffer, char* block_buffer2, long long block_size, long long block_size2, const mem_pestat_t *pes0,
-                             int **sam_lengths_out, const swbwa_fastq_partition_t *partitions)
+                             int **sam_lengths_out, const swbwa_fastq_partition_t *partitions, size_t *packed_bytes_out)
 {
     int n = SWBWA_MAX_READS_PER_BATCH;
     worker_t w;
@@ -2323,6 +2327,7 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
     para = swbwa_shared_params_locked();
     ctime = cputime(); rtime = realtime();
     worker_init(&w, opt, bwt, bns, pac, n_processed, n, NULL, NULL);
+    w.packed_sam = packed_bytes_out != NULL;
     w.seqs = checked_malloc_array(n, sizeof(*w.seqs), "formatted reads");
 
     long nn = (opt->flag&MEM_F_PE)? n>>1 : n;
@@ -2453,6 +2458,7 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
     if (bwa_verbose >= 4) fprintf(stderr, "now n is %d\n", n);
 
     size_t now_f_block_pos = 0;
+    const size_t slack = w.packed_sam ? 0 : SWBWA_SAM_RECORD_SLACK_BYTES;
     char* f_sam_block = sam_blocks_static[(batch_number - 1) % SWBWA_PIPELINE_BUFFER_COUNT];
 #if SWBWA_CPE_DISCARD_DIGEST_ACTIVE
     int discard_hash = swbwa_output_discard_hash_active();
@@ -2466,6 +2472,7 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
         sam_layout_t task = {0};
         task.seqs = w.seqs;
         task.lengths = para->sam_lengths;
+        task.slack = slack;
         task.buffer = f_sam_block;
         task.reads = n;
         if (n < 0) err_fatal(__func__, "negative SAM record count");
@@ -2480,11 +2487,9 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
     }
 #else
     for(int i = 0; i < n; i++) {
-#if SWBWA_CPE_DISCARD_DIGEST_ACTIVE
         if (para->sam_lengths[i] < 0)
             err_fatal(__func__, "negative SAM record length");
-#endif
-        if (now_f_block_pos + para->sam_lengths[i] + SWBWA_SAM_RECORD_SLACK_BYTES > SWBWA_CPE_FORMAT_BUFFER_BYTES)
+        if ((size_t)para->sam_lengths[i] + slack > SWBWA_CPE_FORMAT_BUFFER_BYTES - now_f_block_pos)
             err_fatal(__func__, "SAM output exceeds the per-batch buffer");
 #if SWBWA_CPE_DISCARD_DIGEST_ACTIVE
         w.seqs[i].sam = f_sam_block + (size_t)i * SWBWA_DIGEST_RECORD_BYTES;
@@ -2492,13 +2497,13 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
 #else
         w.seqs[i].sam = f_sam_block + now_f_block_pos;
 #if !SWBWA_HOST_PREP_CPE_TERMINATORS
-        w.seqs[i].sam[(para->sam_lengths[i])] = '\0';
+        if (slack) w.seqs[i].sam[para->sam_lengths[i]] = '\0';
 #endif
-        /* worker12_fast terminates every SE/PE record before batch publication. */
 #endif
-        now_f_block_pos += para->sam_lengths[i] + SWBWA_SAM_RECORD_SLACK_BYTES;
+        now_f_block_pos += (size_t)para->sam_lengths[i] + slack;
     }
 #endif
+    if (packed_bytes_out) *packed_bytes_out = now_f_block_pos;
     /* The next batch may reuse para->sam_lengths while stage 3 is still writing. */
     if (sam_lengths_out != NULL) {
         *sam_lengths_out = NULL;

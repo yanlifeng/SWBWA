@@ -1,4 +1,5 @@
 #include "swbwa_input.h"
+#include "swbwa_io.h"
 #include "swbwa_host_workers.h"
 
 #include <errno.h>
@@ -95,7 +96,8 @@ static void read_slices(void *opaque, int worker, int workers)
             size_t length = end - pos > INT_MAX ? INT_MAX : end - pos;
             int64_t offset = slice->offset + (int64_t)pos;
             double start = input_now();
-            ssize_t count = pread(slice->fd, slice->buffer + pos, length, (off_t)offset);
+            ssize_t count = swbwa_io_pread(slice->fd, slice->buffer + pos,
+                                           length, (off_t)offset, worker);
             int error = errno;
             double seconds = input_now() - start;
             ++result->calls;

@@ -21,6 +21,7 @@ AR  = ar
 # Unified pool defaults on for non-MPI cgs_cross+pool; other builds use manual.
 # OUTPUT_MODE:   split | single_unordered | single_ordered | discard
 # GZIP_OUTPUT:   0 | 1 (.gz output; independent of GZIP_INPUT)
+# HADA_IO:       0 | 1 (enable the optional HADA client; requires USE_MPI=0)
 # OUTPUT_RMA_ONLY: 0 | 1 (dynamic single-file benchmark, no disk writes)
 # DISCARD_HASH_BYTES: 0 hashes each full SAM blob; N is profiling only
 # CPE_DISCARD_DIGEST: 0 | 1 (defaults on for FULL discard on non-MPI cross+pool)
@@ -41,6 +42,7 @@ KSW_I16_MODE        ?= int32_8
 MATESW_DUAL_FORWARD ?= 1
 GZIP_INPUT          ?= 1
 GZIP_OUTPUT         ?= 1
+HADA_IO             ?= 0
 LWPF3_DIR            ?= ../lwpf3
 
 USE_MPI              ?= 1
@@ -68,6 +70,15 @@ endif
 VALID_EXEC_MODES     := single cgs cgs_cross
 VALID_CPE_ALLOCATORS := system pool
 VALID_BOOLEAN_VALUES := 0 1
+ifneq ($(words $(HADA_IO)),1)
+$(error HADA_IO must be 0 or 1)
+endif
+ifeq ($(filter $(VALID_BOOLEAN_VALUES),$(HADA_IO)),)
+$(error HADA_IO must be 0 or 1)
+endif
+ifeq ($(HADA_IO):$(USE_MPI),1:1)
+$(error HADA_IO=1 currently supports non-MPI plain files only)
+endif
 ifneq ($(words $(GZIP_INPUT)),1)
 $(error GZIP_INPUT must be 0 or 1)
 endif
@@ -251,6 +262,7 @@ SWBWA_CPPFLAGS := \
 	-DSWBWA_ENABLE_MATESW_DUAL_FORWARD=$(MATESW_DUAL_FORWARD) \
 	-DSWBWA_ENABLE_GZIP_INPUT=$(GZIP_INPUT) \
 	-DSWBWA_ENABLE_GZIP_OUTPUT=$(GZIP_OUTPUT) \
+	-DSWBWA_ENABLE_HADA=$(HADA_IO) \
 	-DSWBWA_USE_MPI=$(USE_MPI) \
 	-DSWBWA_ENABLE_CPE_KERNEL_OPT=$(CPE_KERNEL_OPT) \
 	-DSWBWA_CPE_LDM_MODE=$(CPE_LDM_MODE) \
@@ -291,6 +303,9 @@ SLAVE_ARCH_FLAGS := -mslave -msimd -fPIC -mieee -mftz -faddress_align=64
 HYBRID_FLAGS     := -mhybrid
 
 LIBS := -Wl,-q -lm -lz -lpthread -lm_slave
+ifeq ($(HADA_IO),1)
+LIBS += -lhadafsclient -lswverbs_ft_perf
+endif
 ifeq ($(shell uname -s),Linux)
 LIBS += -lrt
 endif
@@ -310,6 +325,9 @@ APP_OBJS := $(addprefix $(HOST_DIR)/, \
 	kopen.o pemerge.o maxk.o bwtsw2_core.o bwtsw2_main.o bwtsw2_aux.o \
 	bwt_lite.o bwtsw2_chain.o fastmap.o bwtsw2_pair.o swbwa_mpi.o \
 	swbwa_output.o swbwa_sam_md5.o swbwa_cpe_profile.o swbwa_host_workers.o swbwa_input.o)
+ifeq ($(HADA_IO),1)
+APP_OBJS += $(HOST_DIR)/swbwa_io.o
+endif
 
 SLAVE_DIR     := src/slave
 SLAVE_SOURCES := $(wildcard $(SLAVE_DIR)/*.c)
@@ -362,6 +380,7 @@ endif
 	@echo "CPE_DISCARD_DIGEST=$(CPE_DISCARD_DIGEST)"
 	@echo "GZIP_INPUT=$(GZIP_INPUT)"
 	@echo "GZIP_OUTPUT=$(GZIP_OUTPUT)"
+	@echo "HADA_IO=$(HADA_IO)"
 	@echo "OUTPUT_MODE=$(OUTPUT_MODE)"
 	@echo "OUTPUT_RMA_ONLY=$(OUTPUT_RMA_ONLY)"
 	@echo "DISCARD_HASH_BYTES=$(DISCARD_HASH_BYTES)"
@@ -373,6 +392,10 @@ endif
 	@echo "MPI_LINK_VARIANT=$(MPI_LINK_VARIANT)"
 
 # Compile rules
+ifeq ($(HADA_IO),1)
+$(HOST_DIR)/swbwa_io.o: INCLUDES += -I/usr/sw/include
+endif
+
 $(filter-out $(addprefix $(GZIP_DIR)/,output.o mpe_decode.o mpe_codec_job.o mpe_rapid_firstpass.o),$(GZIP_HOST_OBJECTS)): $(GZIP_DIR)/%.o: $(GZIP_DIR)/%.cpp $(CONFIG_HEADER)
 	$(CXX) $(HOST_ARCH_FLAGS) -c $(DEPFLAGS) $(CFLAGS) $(CXXFLAGS) $(INCLUDES) $(CPPFLAGS) $(GZIP_FLAGS) $< -o $@
 

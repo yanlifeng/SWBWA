@@ -80,6 +80,7 @@ The supported build variables are:
 | `USE_MPI` | `0`, `1` | `1` |
 | `GZIP_INPUT` | `0`, `1` | `1` |
 | `GZIP_OUTPUT` | `0`, `1` | `1`; `.gz` names select parallel CPE compression |
+| `HADA_IO` | `0`, `1` | `0`; enable [runtime HADA selection](docs/HADA_IO.md) for non-MPI runs |
 | `MPI_INPUT_MODE` | `static`, `dynamic` | `dynamic` with MPI |
 | `OUTPUT_MODE` | `split`, `single_unordered`, `single_ordered`, `discard` | MPI dynamic: `single_ordered`; MPI static: `single_unordered`; non-MPI: `split` |
 | `MPI_EXACT_READ_INDEX` | `0`, `1` | `0` (plain FASTQ performance mode) |
@@ -341,6 +342,11 @@ accounting. Tests cover single-node serialized/pipelined execution and multi-nod
 pipelined execution. Benefits depend on the filesystem and computation overlap,
 so retain the runtime override for controlled comparisons. See the
 [input tests](tests/README.md#chunk-output-and-mpe-helpers).
+
+For non-MPI plain SAM files, `mem --sam-writers N` writes directly from the
+ordered SAM ring with up to `HOST_MPE_THREADS` writers. It works on POSIX
+without the vendor SDK. A build with `HADA_IO=1 USE_MPI=0` also accepts
+`--hadafs GROUP` for the index, FASTQ and SAM. See [examples and limits](docs/HADA_IO.md).
 
 Dynamic MPI input has an experimental runtime option,
 `SWBWA_MPI_TICKET_MODE=distributed|global`. The default `distributed` keeps

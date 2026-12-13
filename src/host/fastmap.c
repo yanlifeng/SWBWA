@@ -27,6 +27,7 @@
 #include <zlib.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <getopt.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,7 @@
 #include "swbwa_output.h"
 #include "swbwa_host_workers.h"
 #include "swbwa_input.h"
+#include "swbwa_io.h"
 #include "swbwa_discard_digest.h"
 #include "swbwa_cpe_profile.h"
 #if SWBWA_ENABLE_CODEC
@@ -152,6 +154,7 @@ typedef struct {
 /* Stage 1 has exactly one producer, even in the threaded pipeline. */
 static stage1_timing_t stage1_timing;
 static int input_readers;
+static int timing_hada_input;
 #if SWBWA_ENABLE_GZIP_INPUT
 static int timing_gzip_input;
 #endif
@@ -255,12 +258,13 @@ static void print_timing_report_body(void)
                       stage1_timing.seek_calls,
                       stage1_timing.seek_max_seconds, 4);
     print_timing_line("FASTQ read wall time", stage1_timing.read_seconds, 4);
-    print_timing_stat(input_readers ? "pread calls (worker time sum)" : "FASTQ fread calls",
+    print_timing_stat(input_readers ? (timing_hada_input ? "HADA seek/read (worker time sum)" : "pread calls (worker time sum)") : "FASTQ fread calls",
                       stage1_timing.read_worker_seconds,
                       stage1_timing.read_calls,
                       stage1_timing.read_max_seconds, 6);
     fprintf(stderr, "    read API / readers                            %s / %d\n",
-            input_readers ? "pread" : "fread", input_readers ? input_readers : 1);
+            input_readers ? (timing_hada_input ? "HADA seek/read" : "pread") : "fread",
+            input_readers ? input_readers : 1);
     if (bwa_verbose >= 4) {
         const swbwa_input_usage_t *u = &stage1_timing.usage;
         fprintf(stderr, "    thread resource samples                       %u\n", u->samples);
@@ -352,6 +356,7 @@ typedef struct {
 	int64_t n_processed;
 	int64_t fastq_bytes_per_cg;
 	int is_paired;
+	int sam_writers;
 	bwaidx_t *idx;
 	int64_t fastq_chunk_bytes;
 	int64_t input_position[2];
@@ -368,6 +373,7 @@ typedef struct {
 	int n_seqs;
 	bseq1_t *seqs;
 	int *sam_lengths;
+	size_t packed_bytes;
 	int64_t chunk_id;
 	int64_t n_processed;
 	int64_t expected_records;
@@ -532,7 +538,7 @@ static void read_fastq_parallel(ktp_aux_t *aux, char *buffer, char *buffer2,
 
     for (i = 0; i < count; ++i) {
         int64_t remaining = aux->input_end[i] - aux->input_position[i];
-        inputs[i].fd = fileno(files[i]);
+        inputs[i].fd = swbwa_io_fileno(files[i]);
         inputs[i].buffer = buffers[i];
         inputs[i].offset = aux->input_position[i];
         inputs[i].length = remaining <= 0 ? 0 :
@@ -812,7 +818,11 @@ static void *process(void *shared, int step, void *_data)
 #if SWBWA_USE_MPI && SWBWA_OUTPUT_SINGLE_FILE
             output_lengths = &data->sam_lengths;
 #endif
-			mem_process_seqs_merge2(opt, idx->bwt, idx->bns, idx->pac, n_processed, &(data->n_seqs), &(data->seqs), data->fastq_buffer[0], data->fastq_buffer[1], data->fastq_size[0], data->fastq_size[1], aux->pes, output_lengths, data->fastq_partitions);
+			mem_process_seqs_merge2(opt, idx->bwt, idx->bns, idx->pac, n_processed,
+			                        &data->n_seqs, &data->seqs, data->fastq_buffer[0],
+			                        data->fastq_buffer[1], data->fastq_size[0], data->fastq_size[1],
+			                        aux->pes, output_lengths, data->fastq_partitions,
+			                        aux->sam_writers ? &data->packed_bytes : NULL);
 			free(data->fastq_partitions);
 			data->fastq_partitions = NULL;
 		}
@@ -869,16 +879,25 @@ static void *process(void *shared, int step, void *_data)
             }
 		}
 #else
-#if SWBWA_ENABLE_GZIP_OUTPUT
-        if (swbwa_output_write_prepared_chunk(data->chunk_id, data->chunk_start,
-                                              data->chunk_end, data->seqs, data->sam_lengths,
-                                              data->n_seqs, aux->is_paired,
-                                              data->prepared_output) != 0)
-#else
-        if (swbwa_output_write_chunk(data->chunk_id, data->chunk_start,
-                                     data->chunk_end, data->seqs, data->sam_lengths,
-                                     data->n_seqs, aux->is_paired) != 0)
+        int status;
+#if !SWBWA_USE_MPI && SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_DISCARD
+        if (aux->sam_writers) {
+            const char *ring = data->n_seqs ? data->seqs[0].sam : NULL;
+            status = swbwa_output_write_ring(ring, data->packed_bytes);
+        } else
 #endif
+        {
+#if SWBWA_ENABLE_GZIP_OUTPUT
+            status = swbwa_output_write_prepared_chunk(data->chunk_id, data->chunk_start,
+                        data->chunk_end, data->seqs, data->sam_lengths, data->n_seqs,
+                        aux->is_paired, data->prepared_output);
+#else
+            status = swbwa_output_write_chunk(data->chunk_id, data->chunk_start,
+                        data->chunk_end, data->seqs, data->sam_lengths, data->n_seqs,
+                        aux->is_paired);
+#endif
+        }
+        if (status)
             swbwa_pipeline_fatal(__func__, "failed to write output chunk: %s", strerror(errno));
 #endif
 		t_step3_1 += GetTime() - write_start;
@@ -924,7 +943,7 @@ static void open_fastq_input(const char *path, FILE **file_ptr, int64_t start)
     if (swbwa_mpi_is_root())
         fprintf(stderr, "the input file is %s\n", resolved_path);
 
-    *file_ptr = fopen(resolved_path, "rb");
+    *file_ptr = swbwa_io_fopen(resolved_path, "rb");
     if (*file_ptr == NULL)
         swbwa_pipeline_fatal(__func__, "failed to open input file '%s': %s", resolved_path, strerror(errno));
     if (fseeko(*file_ptr, (off_t)start, SEEK_SET) != 0)
@@ -936,7 +955,7 @@ static void open_fastq_input(const char *path, FILE **file_ptr, int64_t start)
 static int is_gzip_input(const char *path)
 {
     unsigned char magic[2];
-    FILE *file = fopen(path, "rb");
+    FILE *file = swbwa_io_fopen(path, "rb");
     size_t bytes;
     int failed;
 
@@ -987,8 +1006,32 @@ static void init_cpe_allocator(void)
 #endif
 }
 
+#if SWBWA_ENABLE_HADA
+static const char *hada_path(char *buffer, const char *path)
+{
+    if (swbwa_io_hada_path(path)) path += 5;
+    if (!path || path[0] != '/' || !path[1])
+        swbwa_pipeline_fatal(__func__, "--hadafs requires absolute index, FASTQ and -o paths");
+    int n = snprintf(buffer, PATH_MAX, "hada:%s", path);
+    if (n < 0 || n >= PATH_MAX)
+        swbwa_pipeline_fatal(__func__, "HADA path too long");
+    return buffer;
+}
+#endif
+
 int main_mem(int argc, char *argv[])
 {
+    enum { OPT_HADA = 256, OPT_WRITERS };
+    static const struct option long_options[] = {
+        {"hadafs", required_argument, NULL, OPT_HADA},
+        {"sam-writers", required_argument, NULL, OPT_WRITERS},
+        {NULL, 0, NULL, 0}
+    };
+    const char *index_path, *read1_path;
+#if SWBWA_ENABLE_HADA
+    const char *hada_group = NULL;
+    char paths[4][PATH_MAX];
+#endif
 	mem_opt_t *opt, opt0;
     int i, c, ignore_alt = 0, no_mt_io = 0;
 #if SWBWA_ENABLE_GZIP_INPUT
@@ -1012,8 +1055,19 @@ int main_mem(int argc, char *argv[])
 
 	aux.opt = opt = mem_opt_init();
 	memset(&opt0, 0, sizeof(mem_opt_t));
-	while ((c = getopt(argc, argv, "51qpaMSPVYjuk:c:v:s:r:t:R:A:B:O:E:U:w:L:d:T:Q:D:m:I:N:o:f:W:x:G:h:y:K:X:H:F:z:")) >= 0) {
-		if (c == 'k') opt->min_seed_len = atoi(optarg), opt0.min_seed_len = 1;
+	while ((c = getopt_long(argc, argv, "51qpaMSPVYjuk:c:v:s:r:t:R:A:B:O:E:U:w:L:d:T:Q:D:m:I:N:o:f:W:x:G:h:y:K:X:H:F:z:", long_options, NULL)) >= 0) {
+		if (c == OPT_HADA) {
+#if SWBWA_ENABLE_HADA
+			hada_group = optarg;
+#else
+			swbwa_pipeline_fatal(__func__, "--hadafs requires HADA_IO=1 USE_MPI=0");
+#endif
+		} else if (c == OPT_WRITERS) {
+			if (SWBWA_USE_MPI || SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD ||
+			    optarg[0] < '1' || optarg[0] > '0' + SWBWA_HOST_MPE_THREADS || optarg[1])
+				swbwa_pipeline_fatal(__func__, "--sam-writers requires non-MPI file output and 1..%d writers", SWBWA_HOST_MPE_THREADS);
+			aux.sam_writers = optarg[0] - '0';
+		} else if (c == 'k') opt->min_seed_len = atoi(optarg), opt0.min_seed_len = 1;
 		else if (c == '1') no_mt_io = 1;
 		else if (c == 'x') mode = optarg;
 		else if (c == 'w') opt->w = atoi(optarg), opt0.w = 1;
@@ -1169,6 +1223,12 @@ int main_mem(int argc, char *argv[])
 		fprintf(stderr, "       -R STR        read group header line such as '@RG\\tID:foo\\tSM:bar' [null]\n");
 		fprintf(stderr, "       -H STR/FILE   insert STR to header if it starts with @; or insert lines in FILE [null]\n");
 		fprintf(stderr, "       -o FILE       sam file to output results to [stdout]\n");
+#if SWBWA_ENABLE_HADA
+		fprintf(stderr, "       --hadafs GROUP   use HADA for absolute index, FASTQ and -o paths\n");
+#endif
+#if !SWBWA_USE_MPI && SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_DISCARD
+		fprintf(stderr, "       --sam-writers N  write plain SAM directly from the ring with 1..%d writers\n", SWBWA_HOST_MPE_THREADS);
+#endif
 		fprintf(stderr, "       -j            treat ALT contigs as part of the primary assembly (i.e. ignore <idxbase>.alt file)\n");
 		fprintf(stderr, "       -5            for split alignment, take the alignment with the smallest query (not genomic) coordinate as primary\n");
 		fprintf(stderr, "       -q            don't modify mapQ of supplementary alignments\n");
@@ -1233,11 +1293,30 @@ int main_mem(int argc, char *argv[])
 	} else update_a(opt, &opt0);
 	bwa_fill_scmat(opt->a, opt->b, opt->mat);
 	aux.fastq_bytes_per_cg = fastq_bytes_per_cg;
+	index_path = argv[optind];
+	read1_path = argv[optind + 1];
 	read2_path = (optind + 2 < argc && !(opt->flag & MEM_F_PE))
 		? argv[optind + 2] : NULL;
+#if SWBWA_ENABLE_HADA
+	if (hada_group) {
+		if (swbwa_io_set_hada_group(hada_group) != 0)
+			swbwa_pipeline_fatal(__func__, "invalid HADA group");
+		index_path = hada_path(paths[0], index_path);
+		read1_path = hada_path(paths[1], read1_path);
+		if (read2_path) read2_path = hada_path(paths[2], read2_path);
+		output_path = hada_path(paths[3], output_path);
+	}
+	if (swbwa_io_hada_path(output_path) && !aux.sam_writers)
+		aux.sam_writers = SWBWA_HOST_MPE_THREADS;
+#else
+	if (swbwa_io_hada_path(index_path) || swbwa_io_hada_path(read1_path) ||
+	    swbwa_io_hada_path(read2_path) || swbwa_io_hada_path(output_path))
+		swbwa_pipeline_fatal(__func__, "hada: paths require HADA_IO=1 USE_MPI=0");
+#endif
+	timing_hada_input = swbwa_io_hada_path(read1_path) || swbwa_io_hada_path(read2_path);
 
 #if SWBWA_ENABLE_GZIP_INPUT
-	gzip_input = is_gzip_input(argv[optind + 1]);
+	gzip_input = is_gzip_input(read1_path);
 	timing_gzip_input = gzip_input;
 #if SWBWA_USE_MPI
 	{
@@ -1256,6 +1335,8 @@ int main_mem(int argc, char *argv[])
 		swbwa_mpi_abort("single_ordered plain FASTQ requires MPI_INPUT_MODE=dynamic");
 #endif
 	if (gzip_input) {
+		if (timing_hada_input)
+			swbwa_pipeline_fatal(__func__, "HADA input currently supports plain FASTQ only");
 		if (opt->flag & MEM_F_SMARTPE)
 			swbwa_pipeline_fatal(__func__, "gzip input requires separate mate files, not -p");
 		gzip_backend = getenv("SWBWA_GZIP_READER");
@@ -1283,7 +1364,7 @@ int main_mem(int argc, char *argv[])
 		int64_t chunk_count;
 
 		if (swbwa_mpi_fastq_scheduler_open(
-		        argv[optind + 1], read2_path, aux.fastq_bytes_per_cg,
+		        read1_path, read2_path, aux.fastq_bytes_per_cg,
 		        bwa_verbose >= 4,
 		        &assigned_range, &chunk_count) != 0)
 			swbwa_pipeline_fatal(__func__, "failed to initialize MPI FASTQ scheduler");
@@ -1317,9 +1398,9 @@ int main_mem(int argc, char *argv[])
 		swbwa_fastq_range_t range;
 
 		if (prepare_sequential_fastq_input(
-		        argv[optind + 1], read2_path, &aux, &file_size) != 0)
+		        read1_path, read2_path, &aux, &file_size) != 0)
 			swbwa_pipeline_fatal(__func__, "failed to prepare MPI FASTQ input");
-		if (swbwa_mpi_fastq_range(argv[optind + 1], read2_path, &range) != 0)
+		if (swbwa_mpi_fastq_range(read1_path, read2_path, &range) != 0)
 			swbwa_pipeline_fatal(__func__, "failed to assign MPI FASTQ range");
 		aux.input_position[0] = aux.input_position[1] = range.start;
 		aux.input_end[0] = aux.input_end[1] = range.end;
@@ -1346,7 +1427,7 @@ int main_mem(int argc, char *argv[])
 		int64_t file_size;
 
 		if (prepare_sequential_fastq_input(
-		        argv[optind + 1], read2_path, &aux, &file_size) != 0)
+		        read1_path, read2_path, &aux, &file_size) != 0)
 			return 1;
 		aux.input_end[0] = aux.input_end[1] = file_size;
 	}
@@ -1358,11 +1439,11 @@ int main_mem(int argc, char *argv[])
 
 	swbwa_runtime_init();
 
-	aux.idx = bwa_idx_load_from_shm(argv[optind]);
+	aux.idx = swbwa_io_hada_path(index_path) ? NULL : bwa_idx_load_from_shm(index_path);
 	if (aux.idx == 0) {
-		if ((aux.idx = bwa_idx_load(argv[optind], BWA_IDX_ALL)) == 0) {
+		if ((aux.idx = bwa_idx_load(index_path, BWA_IDX_ALL)) == 0) {
 #if SWBWA_USE_MPI
-			swbwa_pipeline_fatal(__func__, "failed to load SWBWA index '%s'", argv[optind]);
+			swbwa_pipeline_fatal(__func__, "failed to load SWBWA index '%s'", index_path);
 #endif
 			return 1; // FIXME: memory leak
 		}
@@ -1375,7 +1456,7 @@ int main_mem(int argc, char *argv[])
 #if SWBWA_ENABLE_GZIP_INPUT
 	if (!gzip_input)
 #endif
-	open_fastq_input(argv[optind + 1], &file1_ptr,
+	open_fastq_input(read1_path, &file1_ptr,
 	                 aux.input_position[0]);
 	if (optind + 2 < argc) {
 		if (opt->flag&MEM_F_PE) {
@@ -1385,7 +1466,7 @@ int main_mem(int argc, char *argv[])
 #if SWBWA_ENABLE_GZIP_INPUT
 			if (!gzip_input)
 #endif
-			open_fastq_input(argv[optind + 2], &file2_ptr,
+			open_fastq_input(read2_path, &file2_ptr,
 			                 aux.input_position[1]);
 			aux.is_paired = 1;
 			opt->flag |= MEM_F_PE;
@@ -1398,6 +1479,10 @@ int main_mem(int argc, char *argv[])
 #if SWBWA_ENABLE_GZIP_INPUT && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
 	int output_status = gzip_input
 	    ? swbwa_output_open_online(output_path, bwa_verbose >= 4)
+	    : swbwa_output_open(output_path, bwa_verbose >= 4);
+#elif !SWBWA_USE_MPI && SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_DISCARD
+	int output_status = aux.sam_writers
+	    ? swbwa_output_open_ring(output_path, bwa_verbose >= 4, aux.sam_writers)
 	    : swbwa_output_open(output_path, bwa_verbose >= 4);
 #else
 	int output_status = swbwa_output_open(output_path, bwa_verbose >= 4);
@@ -1422,13 +1507,16 @@ int main_mem(int argc, char *argv[])
 	}
 	if (swbwa_host_workers_init() != 0)
         swbwa_pipeline_fatal(__func__, "failed to initialize MPE helpers: %s", strerror(errno));
+	if ((file1_ptr && swbwa_io_prepare_reads(swbwa_io_fileno(file1_ptr), input_readers) != 0) ||
+	    (file2_ptr && swbwa_io_prepare_reads(swbwa_io_fileno(file2_ptr), input_readers) != 0))
+		swbwa_pipeline_fatal(__func__, "failed to prepare input handles: %s", strerror(errno));
 	init_cpe_allocator();
 	swbwa_cpe_profile_init();
 #if SWBWA_ENABLE_GZIP_INPUT
 	if (gzip_input) {
 		input_readers = 0;
 #if SWBWA_USE_MPI
-		aux.mpi_gzip_reader = swbwa_mpi_gzip_open(argv[optind + 1], read2_path,
+		aux.mpi_gzip_reader = swbwa_mpi_gzip_open(read1_path, read2_path,
 		    (size_t)aux.fastq_chunk_bytes, SWBWA_CPE_COUNT, bwa_verbose >= 4);
 		if (aux.mpi_gzip_reader == NULL)
 			swbwa_mpi_abort(swbwa_mpi_gzip_error(NULL));
@@ -1440,7 +1528,7 @@ int main_mem(int argc, char *argv[])
 			                "round-robin record chunks (plain FASTQ scheduler bypassed)\n");
 #endif
 #else
-		aux.gzip_reader = swbwa_gzip_open(argv[optind + 1], read2_path,
+		aux.gzip_reader = swbwa_gzip_open(read1_path, read2_path,
 		    256 * 1024, SWBWA_CPE_COUNT, gzip_backend);
 		if (aux.gzip_reader == NULL ||
 		    swbwa_gzip_set_batch_bytes(aux.gzip_reader, (size_t)aux.fastq_chunk_bytes) != 0)
@@ -1568,10 +1656,12 @@ int main_mem(int argc, char *argv[])
 	free(hdr_line);
 	free(opt);
 	bwa_idx_destroy(aux.idx);
-    if (file1_ptr) fclose(file1_ptr);
+    if (file1_ptr) err_fclose(file1_ptr);
 	if (aux.is_paired) {
-        if (file2_ptr) fclose(file2_ptr);
+        if (file2_ptr) err_fclose(file2_ptr);
 	}
+	if (swbwa_io_shutdown() != 0)
+		swbwa_pipeline_fatal(__func__, "failed to close I/O backend: %s", strerror(errno));
 	return 0;
 }
 

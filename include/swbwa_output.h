@@ -7,6 +7,11 @@
 #include "bwa.h"
 
 int swbwa_output_open(const char *path, int debug_enabled);
+/* Plain files only. The producer owns the ring until the blocking write returns. */
+#if !SWBWA_USE_MPI && SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_DISCARD
+int swbwa_output_open_ring(const char *path, int debug_enabled, int writers);
+int swbwa_output_write_ring(const char *data, size_t bytes);
+#endif
 int swbwa_output_write(const void *data, size_t length);
 /* One chunk owns one contiguous extent; single_ordered follows input IDs. */
 int swbwa_output_write_chunk(int64_t id, int64_t start, int64_t end,

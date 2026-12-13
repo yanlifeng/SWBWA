@@ -146,6 +146,7 @@ extern "C" {
     void worker12_pre_fast(void *data, void *context, int l_pos, int r_pos,
                            int tid, int *sam_lens, char **cpe_sams,
                            const mem_pestat_t *pes0, int *s_ids);
+    int worker12_packed_sam(const void *data);
     void worker12_fast(void *data, int l_pos, int r_pos, int tid, int *sam_lens, char **cpe_sams, int* s_ids);
 	smem_i *smem_itr_init(const bwt_t *bwt);
 	void smem_itr_destroy(smem_i *itr);

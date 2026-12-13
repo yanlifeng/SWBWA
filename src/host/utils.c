@@ -45,6 +45,7 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 #include "utils.h"
+#include "swbwa_io.h"
 #include "swbwa_mpi.h"
 
 #include "ksort.h"
@@ -65,7 +66,7 @@ FILE *err_xopen_core(const char *func, const char *fn, const char *mode)
 	FILE *fp = 0;
 	if (strcmp(fn, "-") == 0)
 		return (strstr(mode, "r"))? stdin : stdout;
-	if ((fp = fopen(fn, mode)) == 0) {
+	if ((fp = swbwa_io_fopen(fn, mode)) == 0) {
 		err_fatal(func, "fail to open file '%s' : %s", fn, strerror(errno));
 	}
 	return fp;

@@ -32,6 +32,7 @@
 #include <errno.h>
 #include "bntseq.h"
 #include "utils.h"
+#include "swbwa_io.h"
 
 #include "kseq.h"
 KSEQ_DECLARE(gzFile)
@@ -170,12 +171,15 @@ bntseq_t *bns_restore(const char *prefix)
 	char ann_filename[1024], amb_filename[1024], pac_filename[1024], alt_filename[1024];
 	FILE *fp;
 	bntseq_t *bns;
+	/* The resolved prefix can include both a backend scheme and ".64". */
+	if (strlen(prefix) > sizeof(ann_filename) - sizeof(".ann"))
+		err_fatal(__func__, "reference index prefix too long");
 	strcat(strcpy(ann_filename, prefix), ".ann");
 	strcat(strcpy(amb_filename, prefix), ".amb");
 	strcat(strcpy(pac_filename, prefix), ".pac");
 	bns = bns_restore_core(ann_filename, amb_filename, pac_filename);
 	if (bns == 0) return 0;
-	if ((fp = fopen(strcat(strcpy(alt_filename, prefix), ".alt"), "r")) != 0) { // read .alt file if present
+	if ((fp = swbwa_io_fopen(strcat(strcpy(alt_filename, prefix), ".alt"), "r")) != 0) { // read .alt file if present
 		char str[1024];
 		khash_t(str) *h;
 		int c, i, absent;

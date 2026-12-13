@@ -462,6 +462,33 @@ void worker12_s_pre_fast_cross(void) {
     return;
 }
 
+static void copy_sam_tasks(swbwa_cpe_task_t *para)
+{
+    /* Packed neighbours may share a partially written word at either edge.
+     * Alternate task parity, retaining the CPE that owns each allocation. */
+    const int passes = worker12_packed_sam(para->worker_data) ? 2 : 1;
+    for (int phase = 0; phase < passes; ++phase) {
+        if (phase) {
+            flush_slave_cache();
+            asm volatile("memb" ::: "memory");
+#if SWBWA_USE_CGS
+            athread_ssync_node();
+#else
+            athread_ssync_array();
+#endif
+        }
+        for (long i = 0; i < task_num[_MYID]; ++i) {
+            int task = task_list[_MYID][i];
+            if (passes == 2 && (task & 1) != phase) continue;
+            int begin = task * SWBWA_READS_PER_DYNAMIC_TASK;
+            int end = begin + SWBWA_READS_PER_DYNAMIC_TASK;
+            if (end > para->work_item_count) end = para->work_item_count;
+            worker12_fast(para->worker_data, begin, end, _MYID, para->sam_lengths,
+                          para->sam_records, para->sequence_ids);
+        }
+    }
+}
+
 void worker12_s_fast_cross(void) {
     swbwa_enter_cross_runtime();
     swbwa_cpe_task_t *para = swbwa_task;
@@ -470,12 +497,7 @@ void worker12_s_fast_cross(void) {
 #endif
     swbwa_cpe_profile_enter(para->profile_counters);
     swbwa_cpe_profile_start(SWBWA_CPE_PROFILE_SAM_COPY);
-    for(long i = 0; i < task_num[_MYID]; i++) {
-        int l_pos = task_list[_MYID][i] * SWBWA_READS_PER_DYNAMIC_TASK;
-        int r_pos = l_pos + SWBWA_READS_PER_DYNAMIC_TASK;
-        if(r_pos > para->work_item_count) r_pos = para->work_item_count;
-        worker12_fast(para->worker_data, l_pos, r_pos, _MYID, para->sam_lengths, para->sam_records, para->sequence_ids);
-    }
+    copy_sam_tasks(para);
 
     swbwa_cpe_profile_stop(SWBWA_CPE_PROFILE_SAM_COPY);
     swbwa_cpe_profile_exit(para->profile_counters);
@@ -592,12 +614,7 @@ void worker12_s_pre_fast(swbwa_cpe_task_t *para) {
 void worker12_s_fast(swbwa_cpe_task_t *para) {
     swbwa_cpe_profile_enter(para->profile_counters);
     swbwa_cpe_profile_start(SWBWA_CPE_PROFILE_SAM_COPY);
-    for(long i = 0; i < task_num[_MYID]; i++) {
-        int l_pos = task_list[_MYID][i] * SWBWA_READS_PER_DYNAMIC_TASK;
-        int r_pos = l_pos + SWBWA_READS_PER_DYNAMIC_TASK;
-        if(r_pos > para->work_item_count) r_pos = para->work_item_count;
-        worker12_fast(para->worker_data, l_pos, r_pos, _MYID, para->sam_lengths, para->sam_records, para->sequence_ids);
-    }
+    copy_sam_tasks(para);
     swbwa_cpe_profile_stop(SWBWA_CPE_PROFILE_SAM_COPY);
     swbwa_cpe_profile_exit(para->profile_counters);
     swbwa_cpe_publish_pool_usage(para);

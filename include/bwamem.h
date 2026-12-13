@@ -173,8 +173,9 @@ extern "C" {
     void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntseq_t *bns, const uint8_t *pac, int64_t n_processed, int *n2, bseq1_t **seqs,
                              char* block_buffer, char* block_buffer2, long long block_size, long long block_size2, const mem_pestat_t *pes0,
                              int **sam_lengths_out,
-                             const swbwa_fastq_partition_t *partitions);
-    /* sam_lengths_out: optional, caller-owned result. partitions: borrowed until return. */
+                             const swbwa_fastq_partition_t *partitions, size_t *packed_bytes_out);
+    /* sam_lengths_out: optional, caller-owned. partitions: borrowed until return.
+     * packed_bytes_out requests contiguous, non-NUL SAM slices for this batch. */
 	/**
 	 * Find the aligned regions for one query sequence
 	 *

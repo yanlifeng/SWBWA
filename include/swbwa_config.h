@@ -27,6 +27,9 @@
 #ifndef SWBWA_USE_MPI
 #define SWBWA_USE_MPI 0
 #endif
+#ifndef SWBWA_ENABLE_HADA
+#define SWBWA_ENABLE_HADA 0
+#endif
 
 /* The Makefile enables the optional C++ gzip reader in production builds. */
 #ifndef SWBWA_ENABLE_GZIP_INPUT

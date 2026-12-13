@@ -1533,6 +1533,7 @@ typedef struct {
     bseq1_t *seqs;
     mem_alnreg_v *regs;
     int64_t n_processed;
+    int packed_sam;
 } worker_t;
 
 typedef struct {
@@ -2008,6 +2009,11 @@ void worker12_pre_fast(void *data, void *opaque_context, int l_pos, int r_pos,
     }
 }
 
+int worker12_packed_sam(const void *data)
+{
+    return ((const worker_t *)data)->packed_sam;
+}
+
 void worker12_fast(void *data, int l_pos, int r_pos, int tid, int *sam_lens, char **cpe_sams, int* s_ids)
 {
     worker_t *w = (worker_t*)data;
@@ -2018,7 +2024,7 @@ void worker12_fast(void *data, int l_pos, int r_pos, int tid, int *sam_lens, cha
             swbwa_digest_finish(w->seqs[i].sam, cpe_sams[i], (size_t)sam_lens[i]);
 #else
             memcpy(w->seqs[i].sam, cpe_sams[i], sam_lens[i] * sizeof(char));
-            w->seqs[i].sam[sam_lens[i]] = '\0';
+            if (!w->packed_sam) w->seqs[i].sam[sam_lens[i]] = '\0';
 #endif
             if(cpe_sams[i]) free(cpe_sams[i]);
         }
@@ -2030,7 +2036,7 @@ void worker12_fast(void *data, int l_pos, int r_pos, int tid, int *sam_lens, cha
                 swbwa_digest_finish(w->seqs[i<<1|id].sam, cpe_sams[i<<1|id], (size_t)sam_lens[i<<1|id]);
 #else
                 memcpy(w->seqs[i<<1|id].sam, cpe_sams[i<<1|id], sam_lens[i<<1|id] * sizeof(char));
-                w->seqs[i<<1|id].sam[sam_lens[i<<1|id]] = '\0';
+                if (!w->packed_sam) w->seqs[i<<1|id].sam[sam_lens[i<<1|id]] = '\0';
 #endif
                 if(cpe_sams[i<<1|id]) free(cpe_sams[i<<1|id]);
             }

@@ -142,6 +142,7 @@ void *swbwa_auto_calloc(size_t count, size_t size, unsigned site);
 void *swbwa_auto_realloc(void *ptr, size_t size, unsigned site);
 char *swbwa_auto_strdup(const char *s, unsigned site);
 void swbwa_auto_free(void *ptr);
+void *swbwa_ldm_persist(void *ptr);
 #ifdef __cplusplus
 }
 #endif

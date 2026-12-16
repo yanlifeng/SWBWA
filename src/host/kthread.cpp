@@ -56,6 +56,7 @@ typedef struct {
 typedef struct ktp_t {
     void *shared;
     void *(*func)(void*, int, void*);
+    swbwa_batch_fn batch;
     int64_t index;
     int n_workers, n_steps;
     ktp_worker_t *workers;
@@ -158,6 +159,7 @@ struct QueueWait {
 
 static struct {
     QueueWait reader_full, processor_empty, processor_full, writer_empty;
+    double initial_s, between_s, eof_s;
     bool enabled = false;
 } pipeline_waits;
 
@@ -355,10 +357,34 @@ static void reader_thread(ktp_t* p, BatchQueue& queue, PipelineSync& sync)
     pipeline_thread_check(pthread_setspecific(reader_processor_key, nullptr));
 }
 
+struct InputSource {
+    BatchQueue &queue;
+    bool first;
+};
+
+static void *next_item(void *arg)
+{
+    auto &source = *static_cast<InputSource *>(arg);
+    DataType item;
+    const double before = pipeline_waits.processor_empty.seconds;
+    const bool received = source.queue.pop(item, pipeline_waits.processor_empty, true);
+    const double waited = pipeline_waits.processor_empty.seconds - before;
+    if (!received) {
+        pipeline_waits.eof_s += waited;
+        return nullptr;
+    }
+    if (source.first) pipeline_waits.initial_s = waited;
+    else pipeline_waits.between_s += waited;
+    source.first = false;
+    return item;
+}
+
 static void processor_thread(ktp_t* p, BatchQueue& input, BatchQueue& output)
 {
-    DataType item;
-    while (input.pop(item, pipeline_waits.processor_empty, true)) {
+    InputSource source{input, true};
+    for (;;) {
+        DataType item = p->batch ? p->batch(p->shared, next_item, &source) : next_item(&source);
+        if (!item) break;
         /* Reserve before touching a SAM ring slot, not after producing it.
          * The writer's active item is outside the queue and still owns a slot. */
         output.wait_for_space(pipeline_waits.processor_full, true);
@@ -389,17 +415,34 @@ extern "C" void kt_pipeline_wait_report(void)
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i)
         fprintf(stderr, "    %-43s %10.3f s  (%llu waits)\n", labels[i], rows[i]->seconds,
                 (unsigned long long)rows[i]->events);
+    fprintf(stderr, "    processor input detail: first_s=%.6f between_s=%.6f eof_s=%.6f\n",
+            pipeline_waits.initial_s, pipeline_waits.between_s, pipeline_waits.eof_s);
     fprintf(stderr, "    Concurrent waits overlap; do not add them to stage times.\n");
 }
 
-extern "C" void kt_pipeline_queue(int n_threads, void* (*func)(void*, int, void*), void* shared_data, int n_steps) {
+static void *serial_next(void *arg)
+{
+    ktp_t *p = static_cast<ktp_t *>(arg);
+    return p->func(p->shared, 0, nullptr);
+}
 
+extern "C" void swbwa_pipeline_batched(void *(*func)(void *, int, void *), void *shared_data,
+                                       swbwa_batch_fn batch, int serial)
+{
+    if (serial) {
+        ktp_t p{};
+        p.shared = shared_data;
+        p.func = func;
+        while (void *item = batch(shared_data, serial_next, &p))
+            func(shared_data, 2, func(shared_data, 1, item));
+        func(shared_data, 3, nullptr);
+        return;
+    }
     ktp_t aux;
     aux.func = func;
     aux.shared = shared_data;
-    aux.n_steps = n_steps;
-    assert(n_threads == 3);
-    assert(n_steps == 3);
+    aux.n_steps = 3;
+    aux.batch = batch;
 
     int input_limit = read_queue_item_limit;
     if (const char *setting = std::getenv("SWBWA_INPUT_QUEUE_CHUNKS")) {
@@ -423,4 +466,10 @@ extern "C" void kt_pipeline_queue(int n_threads, void* (*func)(void*, int, void*
     sync.drain();
     reader.join();
     writer.join();
+}
+
+extern "C" void kt_pipeline_queue(int n_threads, void* (*func)(void*, int, void*), void* shared_data, int n_steps)
+{
+    assert(n_threads == 3 && n_steps == 3);
+    swbwa_pipeline_batched(func, shared_data, nullptr, 0);
 }

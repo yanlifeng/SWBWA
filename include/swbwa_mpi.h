@@ -31,7 +31,7 @@ void swbwa_mpi_print_rank_ordered(void (*printer)(void));
 void swbwa_mpi_abort(const char *message);
 
 int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
-                          swbwa_fastq_range_t *range);
+                          int64_t pair_bases, swbwa_fastq_range_t *range);
 
 int swbwa_fastq_chunk_bytes(const char *read1_path,
                             const char *read2_path,
@@ -43,7 +43,7 @@ int swbwa_fastq_chunk_bytes(const char *read1_path,
     SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC
 int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
                                    const char *read2_path,
-                                   int64_t bytes_per_cg,
+                                   int64_t bytes_per_cg, int64_t pair_bases,
                                    int debug_enabled,
                                    swbwa_fastq_range_t *assigned_range,
                                    int64_t *chunk_count);

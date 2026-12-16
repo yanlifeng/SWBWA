@@ -50,6 +50,8 @@
 #include "swbwa_mpi.h"
 #include "swbwa_output.h"
 #include "swbwa_host_workers.h"
+#include "swbwa_pe_batch.h"
+#include "swbwa_pipeline.h"
 #include "swbwa_input.h"
 #include "swbwa_io.h"
 #include "swbwa_discard_digest.h"
@@ -112,6 +114,8 @@ double t_work2 = 0;
 double t_work1_1 = 0;
 double t_work1_2 = 0;
 double t_work1_3 = 0;
+double t_pe_candidates, t_pe_infer, t_pe_finish;
+static double t_pe_format;
 double t_work1_4 = 0;
 double t_work1_5 = 0;
 double t_work1_6 = 0;
@@ -310,10 +314,16 @@ static void print_timing_report_body(void)
                 stage1_timing.slowest_read_bytes);
 
     fprintf(stderr, "\n  Stage 2 worker details\n");
+    if (t_pe_format > 0) print_timing_line("PE physical formatting and batch assembly", t_pe_format, 4);
     print_timing_line("total - active merge worker", t_work1, 4);
     print_timing_line("part 1 - prepare CPE task and reusable buffers", t_work1_1, 6);
     print_timing_line("part 2 - CPE FASTQ formatting and input release", t_work1_2, 6);
     print_timing_line("part 3 - CPE alignment and SAM length pass", t_work1_3, 6);
+    if (t_pe_candidates > 0) {
+        print_timing_line("PE candidate pass", t_pe_candidates, 8);
+        print_timing_line("PE insert statistics", t_pe_infer, 8);
+        print_timing_line("PE pairing and SAM pass", t_pe_finish, 8);
+    }
     print_timing_line("part 4 - assign slices in the shared SAM buffer", t_work1_4, 6);
     print_timing_line("part 5 - CPE SAM record generation", t_work1_5, 6);
     print_timing_line("part 6 - release temporary worker data", t_work1_6, 6);
@@ -353,6 +363,11 @@ void kt_pipeline_queue(int n_threads, void *(*func)(void*, int, void*), void *sh
 typedef struct {
 	mem_opt_t *opt;
 	mem_pestat_t *pes;
+	int64_t pair_bases;
+	double pair_byte_ratio;
+	struct ktp_data *pending;
+	swbwa_pe_block_t *formatted_tail;
+	size_t pending_offset[2];
 	int64_t n_processed;
 	int64_t fastq_bytes_per_cg;
 	int is_paired;
@@ -369,7 +384,7 @@ typedef struct {
 #endif
 } ktp_aux_t;
 
-typedef struct {
+typedef struct ktp_data {
 	int n_seqs;
 	bseq1_t *seqs;
 	int *sam_lengths;
@@ -380,11 +395,73 @@ typedef struct {
 	char *fastq_buffer[2];
 	long long fastq_size[2];
 	swbwa_fastq_partition_t *fastq_partitions;
+	swbwa_pe_block_t *pe_input;
 	int64_t chunk_start, chunk_end;
 #if SWBWA_ENABLE_GZIP_OUTPUT
 	void *prepared_output;
 #endif
 } ktp_data_t;
+
+/* The reader owns the file cursors. Only the processor touches the formatted
+ * tail. A batch may span physical blocks, but at most one tail survives it. */
+static void *next_formatted_pe(void *shared, swbwa_pull_fn pull, void *source)
+{
+    ktp_aux_t *aux = shared;
+    ktp_data_t *out = NULL;
+    swbwa_pe_block_t *last = NULL;
+    int64_t bases = 0;
+    while (bases < aux->pair_bases) {
+        swbwa_pe_block_t *block = aux->formatted_tail;
+        ktp_data_t *raw = block ? NULL : pull(source);
+        if (!block && !raw) break;
+        double start = GetTime();
+        if (raw) {
+            block = calloc(1, sizeof(*block));
+            if (!block) swbwa_pipeline_fatal(__func__, "cannot allocate physical PE block");
+            swbwa_format_pe_block(block, raw->fastq_buffer[0], raw->fastq_buffer[1],
+                                  raw->fastq_size[0]);
+            free(raw->fastq_buffer[0]);
+            free(raw->fastq_buffer[1]);
+            free(raw);
+        }
+        if (!out) {
+            out = calloc(1, sizeof(*out));
+            if (!out) swbwa_pipeline_fatal(__func__, "cannot allocate logical PE batch");
+            out->pe_input = block;
+            out->chunk_start = out->chunk_id = aux->n_processed / 2;
+        } else last->next = block;
+        last = block;
+        bases += swbwa_pe_take(block, aux->pair_bases - bases);
+        if (block->end <= block->begin || block->end > block->pairs)
+            swbwa_pipeline_fatal(__func__, "inconsistent CPE partition counts");
+        out->expected_records += block->end - block->begin;
+        if (out->expected_records > SWBWA_MAX_READS_PER_BATCH / 2)
+            swbwa_pipeline_fatal(__func__, "too many reads for one PE batch; reduce -K");
+        aux->formatted_tail = block->end == block->pairs ? NULL : block;
+        double elapsed = GetTime() - start;
+        t_step2 += elapsed;
+        t_pe_format += elapsed;
+    }
+    if (out) {
+        out->chunk_end = out->chunk_start + out->expected_records;
+        if (bwa_verbose >= 3)
+            fprintf(stderr, "[M::PE] read %lld sequences (%lld bp)\n",
+                    (long long)out->expected_records * 2, (long long)bases);
+    }
+    return out;
+}
+
+static void release_formatted_pe(swbwa_pe_block_t *block, swbwa_pe_block_t *tail)
+{
+    while (block && block != tail) {
+        swbwa_pe_block_t *next = block->next;
+        free(block->reads);
+        free(block->storage[0]);
+        free(block->storage[1]);
+        free(block);
+        block = next;
+    }
+}
 
 static void prepare_batch_output(ktp_data_t *data)
 {
@@ -685,15 +762,8 @@ static void *process(void *shared, int step, void *_data)
 		aux->input_end[0] = aux->input_end[1] = chunk.end;
 		ret->chunk_id = chunk.chunk_id;
 		{
-			int64_t read_index;
 			int index_scale = aux->is_paired ? 2 : 1;
-
-#if SWBWA_MPI_EXACT_READ_INDEX
-			read_index = chunk.first_record;
-#else
-			/* Fast mode needs only a stable, non-overlapping hash seed. */
-			read_index = chunk.start;
-#endif
+			int64_t read_index = chunk.record_count ? chunk.first_record : chunk.start;
 			if (read_index > INT64_MAX / index_scale)
 				swbwa_pipeline_fatal(__func__, "FASTQ read index overflow");
 			ret->n_processed = read_index * index_scale;
@@ -822,7 +892,13 @@ static void *process(void *shared, int step, void *_data)
 			                        &data->n_seqs, &data->seqs, data->fastq_buffer[0],
 			                        data->fastq_buffer[1], data->fastq_size[0], data->fastq_size[1],
 			                        aux->pes, output_lengths, data->fastq_partitions,
-			                        aux->sam_writers ? &data->packed_bytes : NULL);
+			                        aux->sam_writers ? &data->packed_bytes : NULL, data->pe_input);
+            if (data->pe_input) {
+                release_formatted_pe(data->pe_input, aux->formatted_tail);
+                data->pe_input = NULL;
+            }
+			if (aux->pair_bases && data->expected_records && data->n_seqs != 2 * data->expected_records)
+				swbwa_pipeline_fatal(__func__, "formatter changed the FASTQ record count");
 			free(data->fastq_partitions);
 			data->fastq_partitions = NULL;
 		}
@@ -933,6 +1009,174 @@ static void update_a(mem_opt_t *opt, const mem_opt_t *opt0)
 	}
 }
 
+
+enum { PE_SLICES = 16 * SWBWA_HOST_MPE_THREADS };
+
+typedef struct {
+    int64_t bases, pairs;
+    size_t end;
+} pe_slice_t;
+
+typedef struct {
+    ktp_data_t *raw;
+    int count;
+    pe_slice_t slice[PE_SLICES];
+} pe_scan_t;
+
+/* Plain PE uses the same per-record byte layout as the CPE formatter.
+ * Count both sequences: equal record spans do not imply equal read lengths. */
+static void count_pe_slices(void *opaque, int worker, int workers)
+{
+    pe_scan_t *scan = opaque;
+    ktp_data_t *raw = scan->raw;
+    for (int i = worker * scan->count / workers;
+         i < (worker + 1) * scan->count / workers; ++i) {
+        pe_slice_t *s = &scan->slice[i];
+        size_t begin = i ? scan->slice[i-1].end : 0;
+        size_t p[2] = {begin, begin};
+        while (p[0] < s->end) {
+            for (int m = 0; m < 2; ++m) {
+                swbwa_fastq_record_view v;
+                if (swbwa_fastq_record_next(raw->fastq_buffer[m], s->end, &p[m], &v) != 1 ||
+                    !v.length) {
+                    s->pairs = -1;
+                    break;
+                }
+                s->bases += v.length;
+            }
+            if (s->pairs < 0) break;
+            ++s->pairs;
+        }
+        if (p[1] != s->end) s->pairs = -1;
+    }
+}
+
+/* Only the slice containing the threshold needs a record-by-record replay.
+ * If a cut is not a boundary for both mates, let the serial parser handle it. */
+static void skip_pe_prefix(ktp_data_t *raw, int64_t target, int64_t *bases,
+                           int64_t *pairs, size_t offset[2])
+{
+    pe_scan_t scan = {.raw = raw, .count = PE_SLICES};
+    long long size = raw->fastq_size[0];
+    if (size < (1 << 20) || size != raw->fastq_size[1]) return;
+    for (int i = 1; i < scan.count; ++i)
+        scan.slice[i-1].end = get_next_fastq(raw->fastq_buffer[0], size * i / scan.count, size);
+    scan.slice[scan.count-1].end = size;
+    swbwa_host_workers_run(count_pe_slices, &scan);
+    for (int i = 0; i < scan.count; ++i) {
+        const pe_slice_t *s = &scan.slice[i];
+        if (s->pairs < 0 || *bases + s->bases > target) break;
+        *bases += s->bases;
+        *pairs += s->pairs;
+        offset[0] = offset[1] = s->end;
+    }
+}
+
+/* The byte estimate affects read-ahead only, never the logical -K boundary.
+ * Leave a small margin for changes in name length and record alignment. */
+static int64_t pe_read_capacity(const ktp_aux_t *aux, int64_t remaining)
+{
+    double ratio = aux->pair_byte_ratio ? aux->pair_byte_ratio : 1.5;
+    double bytes = remaining * ratio * 1.005 + 4096;
+    return bytes >= SWBWA_CPE_FORMAT_BUFFER_BYTES ? SWBWA_CPE_FORMAT_BUFFER_BYTES
+                                                  : (int64_t)bytes;
+}
+
+/* Keep the raw I/O size independent of the bases used to infer insert sizes.
+ * A complete pair that crosses -K stays in this batch, just as in bseq_read.
+ * Only the reader owns pending; the processor gets independent buffers. */
+static void *process_pair_batch(void *shared, int step, void *data)
+{
+    ktp_aux_t *aux = shared;
+    ktp_data_t *out = NULL;
+    int64_t bases = 0;
+    size_t capacity[2] = {0};
+    if (step != 0) return process(shared, step, data);
+    const int direct = file1_ptr && aux->pair_bases >= (1 << 20);
+    double begin = GetTime(), previous = t_step1;
+    while (bases < aux->pair_bases) {
+        if (!aux->pending) {
+            if (direct)
+                aux->fastq_chunk_bytes = pe_read_capacity(aux, aux->pair_bases - bases);
+            aux->pending = process(shared, 0, NULL);
+            if (!aux->pending) break;
+            aux->pending_offset[0] = aux->pending_offset[1] = 0;
+        }
+        ktp_data_t *raw = aux->pending;
+        size_t from[2] = {aux->pending_offset[0], aux->pending_offset[1]};
+        if (!out) {
+            out = calloc(1, sizeof(*out));
+            if (!out) swbwa_pipeline_fatal(__func__, "cannot allocate PE batch");
+            out->chunk_start = raw->chunk_start + from[0];
+            out->chunk_id = out->chunk_start;
+        }
+        if (direct)
+            skip_pe_prefix(raw, aux->pair_bases, &bases, &out->expected_records,
+                           aux->pending_offset);
+        while (bases < aux->pair_bases &&
+               aux->pending_offset[0] < (size_t)raw->fastq_size[0]) {
+            for (int m = 0; m < 2; ++m) {
+                swbwa_fastq_record_view view;
+                if (swbwa_fastq_record_next(raw->fastq_buffer[m], raw->fastq_size[m],
+                        &aux->pending_offset[m], &view) != 1 || !view.length)
+                    swbwa_pipeline_fatal(__func__, "invalid R%d in PE batch", m + 1);
+                bases += view.length;
+            }
+            ++out->expected_records;
+        }
+        if (out->expected_records > SWBWA_MAX_READS_PER_BATCH / 2)
+            swbwa_pipeline_fatal(__func__, "too many reads for one PE batch; reduce -K");
+        for (int m = 0; m < 2; ++m) {
+            size_t bytes = aux->pending_offset[m] - from[m];
+            size_t need = out->fastq_size[m] + bytes;
+            if (!bytes || need > SWBWA_CPE_FORMAT_BUFFER_BYTES)
+                swbwa_pipeline_fatal(__func__, "PE input exceeds batch buffer; reduce -K");
+            /* Hand the original allocation to the formatter. Only an
+             * under-estimated batch ever needs to append another block. */
+            if (direct && !out->fastq_buffer[m]) {
+                out->fastq_buffer[m] = raw->fastq_buffer[m];
+                raw->fastq_buffer[m] = NULL;
+                out->fastq_size[m] = capacity[m] = need;
+                continue;
+            }
+            if (capacity[m] < need) {
+                size_t size = capacity[m] * 2;
+                if (size < need) size = need;
+                out->fastq_buffer[m] = realloc(out->fastq_buffer[m], size);
+                if (!out->fastq_buffer[m]) swbwa_pipeline_fatal(__func__, "cannot extend PE batch");
+                capacity[m] = size;
+            }
+            memcpy(out->fastq_buffer[m] + out->fastq_size[m], raw->fastq_buffer[m] + from[m], bytes);
+            out->fastq_size[m] = need;
+        }
+        int end1 = aux->pending_offset[0] == (size_t)raw->fastq_size[0];
+        int end2 = aux->pending_offset[1] == (size_t)raw->fastq_size[1];
+        if (end1 != end2)
+            swbwa_pipeline_fatal(__func__, "paired FASTQ record count mismatch");
+        if (direct || end1) {
+            /* Plain input uses positioned reads. Resume at the exact cut
+             * rather than retaining a whole buffer for a short suffix. */
+            if (direct) {
+                for (int m = 0; m < 2; ++m)
+                    aux->input_position[m] -= raw->fastq_size[m] - aux->pending_offset[m];
+            }
+            free(raw->fastq_buffer[0]);
+            free(raw->fastq_buffer[1]);
+            free(raw->fastq_partitions);
+            free(raw);
+            aux->pending = NULL;
+        }
+    }
+    if (out) {
+        if (direct) aux->pair_byte_ratio = (double)out->fastq_size[0] / bases;
+        out->chunk_end = out->chunk_start + out->fastq_size[0];
+        if (bwa_verbose >= 3)
+            fprintf(stderr, "[M::PE] read %lld sequences (%lld bp)\n",
+                    (long long)out->expected_records * 2, (long long)bases);
+    }
+    t_step1 = previous + GetTime() - begin;
+    return out;
+}
 
 static void open_fastq_input(const char *path, FILE **file_ptr, int64_t start)
 {
@@ -1108,6 +1352,7 @@ int main_mem(int argc, char *argv[])
 			if (errno == ERANGE || end == optarg || *end != '\0' || value <= 0)
 				swbwa_pipeline_fatal(__func__, "invalid -K value: '%s'", optarg);
 			fastq_bytes_per_cg = (int64_t)value;
+			aux.pair_bases = value;
 		}
 		else if (c == 'X') opt->mask_level = atof(optarg);
 		else if (c == 'F') bwa_dbg = atoi(optarg);
@@ -1233,7 +1478,8 @@ int main_mem(int argc, char *argv[])
 		fprintf(stderr, "       -5            for split alignment, take the alignment with the smallest query (not genomic) coordinate as primary\n");
 		fprintf(stderr, "       -q            don't modify mapQ of supplementary alignments\n");
 		fprintf(stderr,
-		        "       -K INT        target raw FASTQ bytes per CG and input file"
+		        "       -K INT        PE without -I (except MPI gzip): bases across both mates [10000000 x threads]\n"
+		        "                     otherwise: target raw FASTQ bytes per CG and input file"
 		        " [%lld]\n",
 		        (long long)SWBWA_DEFAULT_FASTQ_BYTES_PER_CG);
 		fprintf(stderr, "\n");
@@ -1297,6 +1543,10 @@ int main_mem(int argc, char *argv[])
 	read1_path = argv[optind + 1];
 	read2_path = (optind + 2 < argc && !(opt->flag & MEM_F_PE))
 		? argv[optind + 2] : NULL;
+	if (read2_path && !aux.pes) {
+		if (!aux.pair_bases) aux.pair_bases = (int64_t)opt->chunk_size * opt->n_threads;
+		aux.fastq_bytes_per_cg = SWBWA_DEFAULT_FASTQ_BYTES_PER_CG;
+	} else aux.pair_bases = 0;
 #if SWBWA_ENABLE_HADA
 	if (hada_group) {
 		if (swbwa_io_set_hada_group(hada_group) != 0)
@@ -1347,6 +1597,13 @@ int main_mem(int argc, char *argv[])
 #if SWBWA_USE_MPI
 		if (strcmp(gzip_backend, "rapid") != 0)
 			swbwa_mpi_abort("MPI gzip requires the distributed rapid backend");
+		if (aux.pair_bases) {
+			/* The distributed decoder owns the logical batch boundaries. */
+			aux.fastq_bytes_per_cg = fastq_bytes_per_cg;
+			aux.pair_bases = 0;
+			if (swbwa_mpi_is_root())
+				fprintf(stderr, "[W::MPI gzip] -K is a byte target here; inferred PE batches may differ from BWA-MEM. Use plain input for exact -K.\n");
+		}
 #endif
 		if (aux.fastq_bytes_per_cg > SWBWA_CPE_FORMAT_BUFFER_BYTES / SWBWA_CG_COUNT)
 			swbwa_pipeline_fatal(__func__, "gzip FASTQ batch exceeds the CPE formatting buffer");
@@ -1364,7 +1621,7 @@ int main_mem(int argc, char *argv[])
 		int64_t chunk_count;
 
 		if (swbwa_mpi_fastq_scheduler_open(
-		        read1_path, read2_path, aux.fastq_bytes_per_cg,
+		        read1_path, read2_path, aux.fastq_bytes_per_cg, aux.pair_bases,
 		        bwa_verbose >= 4,
 		        &assigned_range, &chunk_count) != 0)
 			swbwa_pipeline_fatal(__func__, "failed to initialize MPI FASTQ scheduler");
@@ -1376,12 +1633,7 @@ int main_mem(int argc, char *argv[])
 			        " cg_count=%d chunk_bytes=%lld micro_chunk_bytes=%lld"
 			        " fine_chunk_bytes=%lld tail_percent=%d"
 			        " fine_tail_waves=%d file_bytes=%lld"
-			        " scheduler=%s"
-#if SWBWA_MPI_EXACT_READ_INDEX
-			        " read_index=exact\n",
-#else
-			        " read_index=byte_offset\n",
-#endif
+			        " scheduler=%s read_index=%s pair_bases=%lld\n",
 			        (long long)chunk_count,
 			        (long long)aux.fastq_bytes_per_cg, SWBWA_CG_COUNT,
 			        (long long)swbwa_mpi_fastq_scheduler_chunk_bytes(),
@@ -1390,7 +1642,9 @@ int main_mem(int argc, char *argv[])
 			        swbwa_mpi_fastq_scheduler_tail_percent(),
 			        swbwa_mpi_fastq_scheduler_fine_tail_waves(),
 			        (long long)assigned_range.file_size,
-			        swbwa_mpi_fastq_scheduler_ticket_mode());
+			        swbwa_mpi_fastq_scheduler_ticket_mode(),
+			        assigned_range.record_count ? "exact" : "byte_offset",
+			        (long long)aux.pair_bases);
 	}
 #else
 	{
@@ -1400,26 +1654,26 @@ int main_mem(int argc, char *argv[])
 		if (prepare_sequential_fastq_input(
 		        read1_path, read2_path, &aux, &file_size) != 0)
 			swbwa_pipeline_fatal(__func__, "failed to prepare MPI FASTQ input");
-		if (swbwa_mpi_fastq_range(read1_path, read2_path, &range) != 0)
+		if (swbwa_mpi_fastq_range(read1_path, read2_path, aux.pair_bases, &range) != 0)
 			swbwa_pipeline_fatal(__func__, "failed to assign MPI FASTQ range");
 		aux.input_position[0] = aux.input_position[1] = range.start;
 		aux.input_end[0] = aux.input_end[1] = range.end;
-#if SWBWA_MPI_EXACT_READ_INDEX
 		aux.n_processed =
 			range.first_record * (read2_path != NULL ? 2 : 1);
-		fprintf(stderr,
+		if (SWBWA_MPI_EXACT_READ_INDEX || !read2_path || aux.pair_bases) {
+			fprintf(stderr,
 		        "[MPI rank %06d/%06d] input range: records=[%lld, %lld)"
 		        " bytes=[%lld, %lld)\n",
 		        swbwa_mpi_rank(), swbwa_mpi_size(),
 		        (long long)range.first_record,
 		        (long long)(range.first_record + range.record_count),
 		        (long long)range.start, (long long)range.end);
-#else
-		fprintf(stderr,
+		} else {
+			fprintf(stderr,
 		        "[MPI rank %06d/%06d] input range: bytes=[%lld, %lld)\n",
 		        swbwa_mpi_rank(), swbwa_mpi_size(),
 		        (long long)range.start, (long long)range.end);
-#endif
+		}
 	}
 #endif
 #else
@@ -1555,8 +1809,21 @@ int main_mem(int argc, char *argv[])
 		          strerror(errno));
 #endif
 	double t0 = GetTime();
-	if (no_mt_io) kt_pipeline_single(1, process, &aux, 3);
-	else kt_pipeline_queue(3, process, &aux, 3);
+	void *(*pipeline_step)(void *, int, void *) = process;
+#if !SWBWA_USE_MPI || SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_STATIC
+	if (aux.pair_bases) pipeline_step = process_pair_batch;
+#endif
+#if !SWBWA_USE_MPI
+    if (file1_ptr && aux.pair_bases >= (1 << 20)) {
+        /* Cap read-ahead for small -K. The physical block size never
+         * determines the set of pairs used for insert-size statistics. */
+        if (aux.pair_bases <= INT64_MAX / 2 && aux.fastq_chunk_bytes > 2 * aux.pair_bases)
+            aux.fastq_chunk_bytes = 2 * aux.pair_bases;
+        swbwa_pipeline_batched(process, &aux, next_formatted_pe, no_mt_io);
+    } else
+#endif
+    if (no_mt_io) kt_pipeline_single(1, pipeline_step, &aux, 3);
+    else kt_pipeline_queue(3, pipeline_step, &aux, 3);
     /* Stage 3 has flushed; exclude rank-ordered reports and MPI teardown. */
     t_tot += GetTime() - t0;
 #if SWBWA_ENABLE_GZIP_INPUT

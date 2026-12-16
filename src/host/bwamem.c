@@ -49,6 +49,7 @@
 #include "swbwa_config.h"
 #include "swbwa_discard_digest.h"
 #include "swbwa_cpe.h"
+#include "swbwa_pe_batch.h"
 #if SWBWA_ENABLE_CODEC
 #include <pthread.h>
 #include "swbwa_codec_runtime.h"
@@ -98,6 +99,7 @@ extern double t_work2;
 extern double t_work1_1;
 extern double t_work1_2;
 extern double t_work1_3;
+extern double t_pe_candidates, t_pe_infer, t_pe_finish;
 extern double t_work1_4;
 extern double t_work1_5;
 extern double t_work1_6;
@@ -2309,9 +2311,51 @@ void swbwa_codec_runtime_report(FILE *stream)
 }
 #endif
 
+/* Format a physical input once, before the exact PE batch is known. The
+ * caller holds onto the fields, not the raw FASTQ, until its last consumer. */
+void swbwa_format_pe_block(swbwa_pe_block_t *block, char *r1, char *r2, long long size)
+{
+    worker_t w = {0};
+    size_t capacity = size + 64 * SWBWA_CPE_COUNT;
+    w.seqs = block->reads = checked_malloc_array(SWBWA_MAX_READS_PER_BATCH,
+                                                  sizeof(*w.seqs), "PE descriptors");
+    for (int m = 0; m < 2; ++m)
+        block->storage[m] = checked_malloc_array(capacity, 1, "PE formatted fields");
+#if SWBWA_ENABLE_CODEC
+    swbwa_cpe_runtime_lock();
+#endif
+    swbwa_cpe_task_t *p = swbwa_shared_params_locked();
+    p->worker_data = &w;
+    p->fastq_buffer[0] = r1;
+    p->fastq_buffer[1] = r2;
+    p->fastq_size[0] = p->fastq_size[1] = size;
+    p->fastq_partitions = NULL;
+    p->formatted_buffer_size = capacity;
+    p->formatted_buffer[0] = block->storage[0];
+    p->formatted_buffer[1] = block->storage[1];
+    p->pe_base_counts = block->bases;
+#if SWBWA_USE_CROSS_SEGMENT
+    swbwa_cross_runtime_init(&swbwa_shared_cross_runtime, p);
+    swbwa_cross_run(swbwa_cross_entry(&swbwa_shared_cross_runtime,
+                                      (void*)slave_cpe_format_pre_cross));
+#else
+    swbwa_cpe_run_with_mpi_progress((void*)slave_cpe_format_pre, p, SWBWA_CPE_PROGRESS_FORMAT);
+#endif
+    for (int i = 0; i < SWBWA_CPE_COUNT; ++i) {
+        block->counts[i] = p->formatted_read_counts[i];
+        block->pairs += block->counts[i];
+    }
+    p->worker_data = NULL;
+    p->pe_base_counts = NULL;
+#if SWBWA_ENABLE_CODEC
+    swbwa_cpe_runtime_unlock();
+#endif
+}
+
 void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntseq_t *bns, const uint8_t *pac, int64_t n_processed, int *n2, bseq1_t **seqs2,
                              char* block_buffer, char* block_buffer2, long long block_size, long long block_size2, const mem_pestat_t *pes0,
-                             int **sam_lengths_out, const swbwa_fastq_partition_t *partitions, size_t *packed_bytes_out)
+                             int **sam_lengths_out, const swbwa_fastq_partition_t *partitions, size_t *packed_bytes_out,
+                             const swbwa_pe_block_t *formatted)
 {
     int n = SWBWA_MAX_READS_PER_BATCH;
     worker_t w;
@@ -2348,18 +2392,20 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
 #endif
 
     batch_number++;
-    if (tmp_block_buffer == NULL) {
+    if (!sam_blocks_static[0]) {
 #if SWBWA_HOST_PREP_REUSE || SWBWA_HOST_PREP_CPE_TERMINATORS
         fprintf(stderr, "[host-prep] reuse=%d cpe_terminators=%d\n",
                 SWBWA_HOST_PREP_REUSE, SWBWA_HOST_PREP_CPE_TERMINATORS);
 #endif
-        tmp_block_buffer = checked_malloc_array(SWBWA_CPE_FORMAT_BUFFER_BYTES, sizeof(*tmp_block_buffer), "temporary FASTQ block");
-        tmp_block_buffer2 = checked_malloc_array(SWBWA_CPE_FORMAT_BUFFER_BYTES, sizeof(*tmp_block_buffer2), "temporary paired FASTQ block");
         for(int i = 0; i < SWBWA_PIPELINE_BUFFER_COUNT; i++) {
             sam_blocks_static[i] = checked_malloc_array(SWBWA_CPE_FORMAT_BUFFER_BYTES, sizeof(*sam_blocks_static[i]), "static SAM block");
         }
     }
 
+    if (!formatted && !tmp_block_buffer) {
+        tmp_block_buffer = checked_malloc_array(SWBWA_CPE_FORMAT_BUFFER_BYTES, 1, "temporary FASTQ block");
+        tmp_block_buffer2 = checked_malloc_array(SWBWA_CPE_FORMAT_BUFFER_BYTES, 1, "temporary paired FASTQ block");
+    }
     para->work_item_count = nn;
     para->worker_data = (void*)&w;
 #if SWBWA_HOST_PREP_REUSE
@@ -2380,6 +2426,15 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
     para->fastq_size[0] = block_size;
     para->fastq_size[1] = block_size2;
     para->fastq_partitions = partitions;
+    if (formatted) {
+        para->pe_input = formatted;
+        para->pe_destination = w.seqs;
+        para->work_item_count = 0;
+        for (const swbwa_pe_block_t *b = formatted; b; b = b->next)
+            para->work_item_count += b->end - b->begin;
+        if (para->work_item_count <= 0 || para->work_item_count > nn)
+            err_fatal(__func__, "invalid logical PE batch size");
+    }
     para->formatted_buffer[0] = tmp_block_buffer;
     para->formatted_buffer[1] = tmp_block_buffer2;
     para->formatted_buffer_size = SWBWA_CPE_FORMAT_BUFFER_BYTES;
@@ -2431,6 +2486,8 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
     for(int i = 0; i < SWBWA_CPE_COUNT; i++) {
         para->work_item_count += para->formatted_read_counts[i];
     }
+    para->pe_input = NULL;
+    para->pe_destination = NULL;
     free(block_buffer);
     free(block_buffer2);
 #if SWBWA_HOST_PREP_REUSE
@@ -2443,13 +2500,38 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
     t_work1_2 += GetTime() - tt0;
 
     tt0 = GetTime();
+    /* A fixed -I and SE retain the original fused path. Otherwise all pairs
+     * in the logical batch contribute to one common insert distribution. */
+    mem_pestat_t inferred[4];
+    int infer = (opt->flag & MEM_F_PE) && !pes0;
+    para->insert_samples = infer ? checked_malloc_array(para->work_item_count,
+        sizeof(*para->insert_samples), "PE insert observations") : NULL;
+    double pass_start = infer ? GetTime() : 0;
+    for (int pass = 0; pass <= infer; ++pass) {
+        if (pass) {
+            double start = GetTime();
+            t_pe_candidates += start - pass_start;
+            swbwa_pestat_samples(opt, para->work_item_count, para->insert_samples, inferred);
+            para->pes = inferred;
+            pass_start = GetTime();
+            t_pe_infer += pass_start - start;
+        }
 #if SWBWA_USE_CROSS_SEGMENT
-    swbwa_cross_run(pre_entry);
+        swbwa_cross_run(pre_entry);
 #else
-    swbwa_cpe_run_with_mpi_progress(
-        (void*)slave_worker12_s_pre_fast, para, SWBWA_CPE_PROGRESS_ALIGN);
+        swbwa_cpe_run_with_mpi_progress(
+            (void*)slave_worker12_s_pre_fast, para, SWBWA_CPE_PROGRESS_ALIGN);
 #endif
+    }
+    if (infer) t_pe_finish += GetTime() - pass_start;
+    free(para->insert_samples);
+    para->insert_samples = NULL;
+    para->pes = pes0;
     if (bwa_verbose >= 4) fprintf(stderr, "slave pre done\n");
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    swbwa_host_malloc_stats_cpe(para->system_live, para->system_peak,
+                                NULL, SWBWA_CPE_COUNT);
+#endif
     t_work1_3 += GetTime() - tt0;
 
     tt0 = GetTime();
@@ -2523,6 +2605,10 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
         (void*)slave_worker12_s_fast, para, SWBWA_CPE_PROGRESS_SAM);
 #endif
     t_work1_5 += GetTime() - tt0;
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    swbwa_host_malloc_stats_cpe(para->system_live, para->system_peak,
+                                para->pool_high_water, SWBWA_CPE_COUNT);
+#endif
 
 #if SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_POOL
     if (bwa_verbose >= 4) {

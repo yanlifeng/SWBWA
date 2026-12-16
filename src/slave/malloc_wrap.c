@@ -498,23 +498,72 @@ static void *pool_malloc(size_t size) {
     return res_address;
 }
 
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+/* Only system allocations need extra accounting. The backing region for
+ * the cross-segment pool is already charged once to the host. Keep the
+ * SDK allocator's alignment; the profiling header is not payload. */
+enum { SYSTEM_HEADER_BYTES = 64 };
+static size_t system_live[SWBWA_CPE_COUNT], system_peak[SWBWA_CPE_COUNT];
+
+void swbwa_cpe_heap_snapshot(size_t *live, size_t *peak)
+{
+    live[_MYID] = system_live[_MYID];
+    peak[_MYID] = system_peak[_MYID];
+}
+
+static void *system_resize(void *ptr, size_t size)
+{
+    size_t *base = ptr ? (size_t *)((char *)ptr - SYSTEM_HEADER_BYTES) : NULL;
+    size_t old = base ? *base : 0;
+    const int id = _MYID;
+    if (size > SIZE_MAX - SYSTEM_HEADER_BYTES) return NULL;
+    if (!size && ptr) {
+        free(base);
+        system_live[id] -= old;
+        return NULL;
+    }
+    base = base ? realloc(base, size + SYSTEM_HEADER_BYTES)
+                : malloc(size + SYSTEM_HEADER_BYTES);
+    if (!base) return NULL;
+    *base = size;
+    system_live[id] = system_live[id] - old + size;
+    if (system_peak[id] < system_live[id]) system_peak[id] = system_live[id];
+    return (char *)base + SYSTEM_HEADER_BYTES;
+}
+#endif
+
 void *cpe_pool_malloc(size_t size) {
+#if SWBWA_ENABLE_HOST_MALLOC_STATS && SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_SYSTEM
+    return system_resize(NULL, size);
+#endif
     if(size < 4) size = 4;
 
     if (size > (1 << (SWBWA_ALLOC_SIZE_CLASS_COUNT + 1))) {
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+        return system_resize(NULL, size);
+#else
         return malloc(size);
+#endif
     }
     return pool_malloc(size);
 }
 
 void cpe_pool_free(void *ptr) {
     if (ptr == NULL) return;
+#if SWBWA_ENABLE_HOST_MALLOC_STATS && SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_SYSTEM
+    system_resize(ptr, 0);
+    return;
+#endif
     if (SWBWA_ALLOC_INITIALIZED == 0) allocator_init();
 
     int pos1 = -1;
     int pos2 = -1;
     if (!find_pool_tree(ptr, &pos1, &pos2)) {
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+        system_resize(ptr, 0);
+#else
         free(ptr);
+#endif
         return;
     }
     int free_seg_pos = segment_index(SWBWA_ALLOC_TREES[pos1][pos2], block_sizes[pos1], ptr);
@@ -524,6 +573,9 @@ void cpe_pool_free(void *ptr) {
 }
 
 void *cpe_pool_realloc(void *ptr, size_t size) {
+#if SWBWA_ENABLE_HOST_MALLOC_STATS && SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_SYSTEM
+    return system_resize(ptr, size);
+#endif
     if (SWBWA_ALLOC_INITIALIZED == 0) allocator_init();
     if (ptr == NULL && size == 0) {
         return NULL;
@@ -541,7 +593,11 @@ void *cpe_pool_realloc(void *ptr, size_t size) {
     int pos1 = -1;
     int pos2 = -1;
     if (!find_pool_tree(ptr, &pos1, &pos2)) {
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+        return system_resize(ptr, size);
+#else
         return realloc(ptr, size);
+#endif
     }
 
     size_t old_size = block_sizes[pos1];

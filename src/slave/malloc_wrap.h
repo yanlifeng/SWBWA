@@ -10,6 +10,9 @@ extern "C" {
 #endif
 
 void set_big_buffer(char *buffer, long long bytes_per_cpe);
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+void swbwa_cpe_heap_snapshot(size_t *live, size_t *peak);
+#endif
 
 void *wrap_calloc(size_t nmemb, size_t size,
                   const char *file, unsigned int line, const char *func);

@@ -88,6 +88,21 @@ FASTQ 格式化始终在 CPE 上执行，没有单独的格式化模式开关。
 | `OUTPUT_RMA_ONLY` | `0`、`1`（仅限 MPI 单文件输出 profiling） | `0` |
 | `DISCARD_HASH_BYTES` | 非负字节数；`0` 检查完整 SAM blob | `0` |
 
+单独编译 `HOST_MALLOC_STATS=1` 可打开堆内存统计。`[SWBWA heap]` 中的
+`host_peak` 是主核同时存活的申请字节峰值，已经包含整个从核池的预留空间，
+不可再加 `pool_used`。`joint_observed` 在比对阶段边界汇总主核和从核系统堆；
+`cpe_upper` 是从核系统堆各自峰值之和，仅作上界。它们不是 RSS，不含栈、
+LDM、未包装的库和分配器自身开销。统计会影响分配开销，请勿用该版本测性能。
+运行时设 `SWBWA_HEAP_TRACE=1`，主核存活量相对上一事件变化至少 64 KiB 时
+记录节点本地单调时钟。多个同节点进程按时间合并，不直接加各进程峰值。
+MPI 同时指定未用过的 `SWBWA_RANK_REPORT_PREFIX`，各进程独立写
+`.heapNNNNNN.log`，避免多进程日志交错。使用前确认 `errors`、`unmatched`、`dropped` 均为零。
+
+`CPE_ALLOCATOR=pool` 默认在主存中为每个从核预留 24 MiB（384 个从核共 9 GiB），
+与片上 LDM 预算无关。未指定 `-I` 的双端比对需跨两次从核调用保留候选。建议先用
+`-v 4` 查看各批次的 `[CPE pool]` 最高用量，再决定是否通过编译参数
+`EXTRA_CPPFLAGS=-DSWBWA_CPE_POOL_BYTES_PER_CPE=...` 缩小池容量（单位为字节）。
+
 `float16_32` 属于实验实现，不保证与默认整数 kernel 的 SAM 等价。
 `CPE_PROFILE=1` 需要已安装的 LWPF3（`LWPF3_DIR`）；默认关闭从核 profiling，
 详细运行诊断需显式使用 `-v 4`。
@@ -119,7 +134,7 @@ bash build.sh 6 EXEC_MODE=cgs_cross CPE_ALLOCATOR=pool USE_MPI=0 GZIP_INPUT=1
 
 默认 `SWBWA_GZIP_READER=rapid` 使用从核并行解压，不预建索引，也不先由主核
 完整解压一次。可设置 `SWBWA_GZIP_READER=zlib` 对照主核串行解压。
-`-K` 仍表示每 CG 的解压后 FASTQ 批次大小，与压缩流中的探测间隔无关。
+除下文的非 MPI 双端自动估计外，`-K` 表示每 CG 的解压后 FASTQ 批次大小，与压缩流中的探测间隔无关。
 解压和比对共享从核运行时，不能同时使用同一批从核；排队等待时间单独统计。
 后续比对、SAM 生成和输出流程复用原实现。
 
@@ -205,7 +220,23 @@ bash build.sh 8 EXEC_MODE=cgs_cross CPE_ALLOCATOR=pool USE_MPI=0
 逐字节MD5，不排序、不创建SAM文件，结束时报告MD5、字节数和记录数。
 不能与MPI、discard或OUTPUT_RMA_ONLY组合；详见[流式校验](docs/SAM_STREAM_MD5.md)。
 
-对于 dynamic 未压缩 FASTQ 输入，默认 `MPI_EXACT_READ_INDEX=0` 跳过全文件记录索引扫描，使用
+双端不指定 `-I` 时，两个程序应指定相同的 `-K`（如 `-K 10000000`）。
+这里按两个 mate 的序列碱基总数分批，达到阈值的最后一对仍属于本批；
+未指定时阈值为 1000 万乘以 `-t`。每批只估计一次插入片段分布。
+这适用于 plain 和非 MPI gzip；MPI gzip 仍根据解压后的字节目标估计每批记录数，
+不保证自动估计的 PE 批次与 x86 相同。plain PE 仍要求两个文件的记录字节布局一致。
+若超过从核格式化缓冲区或 read 数量上限，请减小 `-K`。
+
+非 MPI、未指定 `-I` 的 plain PE 在阈值达到 1,048,576 个碱基时，将读入块与
+比对批次分开。Reader 按字节读入并对齐记录；CPE 格式化时同步统计两端碱基数。
+处理线程用各分段的小计找到切点，只在切点所在分段查看逐对长度。跨块组批只复制
+描述符，不重新拼接序列和质量字符串。日志中的 `PE physical formatting and batch assembly`
+已计入 Stage2，等待读入块的时间单列。较小阈值仍由 Reader 划分比对批次。
+
+单端无需对齐 `-K`。plain MPI 的单端和自动估计的双端会在启动时自动建立全局
+read 序号索引。自动估计时需扫描两端 FASTQ，静态分区、动态领票均保持完整批次，
+不再拆分尾批。这会增加启动 I/O。指定 `-I` 的双端仍按每 CG 的 FASTQ 字节数解释
+`-K`，默认 `MPI_EXACT_READ_INDEX=0` 跳过全文件记录索引扫描，使用
 字节偏移生成比对平分时的选择种子。有序输出仍保持输入顺序，但平分候选的选择可能
 与标准 SAM 不同。严格检查 SAM MD5 时，编译时指定 `MPI_EXACT_READ_INDEX=1`：
 rank 0 会在比对前扫描完整 FASTQ，建立精确的记录前缀索引；其他比对参数也需要与

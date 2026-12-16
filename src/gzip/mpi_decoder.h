@@ -123,6 +123,10 @@ int swbwa_mpi_decoder_open(MPI_Comm comm, const char *path,
                           const swbwa_mpi_decoder_config *config,
                           swbwa_mpi_decoder **decoder, char *error, size_t error_size);
 
+/* Optional, local only. Call once before the first next to overlap the
+ * second mate's first read with decoding the first mate. No cursor advance. */
+int swbwa_mpi_decoder_prefetch_first(swbwa_mpi_decoder *decoder);
+
 /* Collective, in identical order on all ranks. Returns 1 for a committed
  * epoch (including the last, possibly empty epoch with eof=1), 0 on subsequent
  * EOF calls, -1 on error. All ranks receive the same success/EOF status.

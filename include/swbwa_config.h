@@ -210,7 +210,7 @@
 #endif
 
 #ifndef SWBWA_ENABLE_CPE_MALLOC_WRAPPER
-#if SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_POOL
+#if SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_POOL || SWBWA_ENABLE_HOST_MALLOC_STATS
 #define SWBWA_ENABLE_CPE_MALLOC_WRAPPER 1
 #else
 #define SWBWA_ENABLE_CPE_MALLOC_WRAPPER 0
@@ -280,6 +280,7 @@
 #endif
 
 #ifndef SWBWA_CPE_POOL_BYTES_PER_CPE
+/* PE insert inference retains candidates until the second CPE pass. */
 #define SWBWA_CPE_POOL_BYTES_PER_CPE (24LL << 20)
 #endif
 

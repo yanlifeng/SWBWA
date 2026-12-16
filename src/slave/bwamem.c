@@ -37,6 +37,7 @@
 
 #include "kstring.h"
 #include "bwamem.h"
+#include "swbwa_insert.h"
 #include "swbwa_cpe_profile.h"
 #include "bntseq.h"
 #include "ksw.h"
@@ -1867,7 +1868,8 @@ __uncached long format_partition_read_counts[SWBWA_CPE_COUNT];
 
 int format_seqs(char *buffer, long long buffer_size, char *buffer2,
                 long long buffer_size2, char *tmp_buffer, char *tmp_buffer2,
-                long long tmp_buffer_size, void *data, const swbwa_fastq_partition_t *partition)
+                long long tmp_buffer_size, void *data, const swbwa_fastq_partition_t *partition,
+                int64_t *base_count)
 {
     worker_t *w = (worker_t*)data;
     const int is_paired = buffer_size2 > 0;
@@ -1881,6 +1883,8 @@ int format_seqs(char *buffer, long long buffer_size, char *buffer2,
     long long tmp_buffer_pos = 0;
     long long tmp_buffer_pos2 = 0;
     int local_read_index = 0;
+    int64_t bases = 0;
+    const int checked = partition != NULL || base_count != NULL;
     bseq1_t seq;
     bseq1_t seq2;
 
@@ -1898,13 +1902,13 @@ int format_seqs(char *buffer, long long buffer_size, char *buffer2,
 
     while (parse_fastq_record(buffer, buffer_size, &buffer_pos,
                               tmp_buffer, tmp_buffer_size, &tmp_buffer_pos,
-                              &seq, partition != NULL)) {
+                              &seq, checked)) {
         int seq_count = (int)first_read_index + local_read_index;
 
         if (is_paired &&
             !parse_fastq_record(buffer2, buffer_size2, &buffer_pos2,
                                 tmp_buffer2, tmp_buffer_size, &tmp_buffer_pos2,
-                                &seq2, partition != NULL)) {
+                                &seq2, checked)) {
             swbwa_cpe_fail(SWBWA_CPE_ERR_FASTQ_PAIR_SHORT,
                            (long)buffer_pos2, (long)buffer_size2,
                            local_read_index);
@@ -1922,6 +1926,11 @@ int format_seqs(char *buffer, long long buffer_size, char *buffer2,
         ++local_read_index;
 
         if (is_paired) {
+            if (base_count) {
+                if (seq.l_seq <= 0 || seq2.l_seq <= 0)
+                    swbwa_cpe_fail(SWBWA_CPE_ERR_FASTQ_TRUNCATED, seq.l_seq, seq2.l_seq, 0);
+                bases += (int64_t)seq.l_seq + seq2.l_seq;
+            }
             w->seqs[seq_count << 1] = seq;
             w->seqs[seq_count << 1 | 1] = seq2;
         } else {
@@ -1934,16 +1943,15 @@ int format_seqs(char *buffer, long long buffer_size, char *buffer2,
                        local_read_index, local_read_count, (long)buffer_pos2);
     }
 
+    if (base_count) *base_count = bases;
     sync_format_workers();
     return local_read_count;
 }
 
 void worker12_pre_fast(void *data, void *opaque_context, int l_pos, int r_pos,
                        int tid, int *sam_lens, char **cpe_sams,
-                       const mem_pestat_t *pes0, int *s_ids)
+                       const mem_pestat_t *pes, uint64_t *samples)
 {
-    extern int mem_sam_pe(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, const mem_pestat_t pes[4], uint64_t id, bseq1_t s[2], mem_alnreg_v a[2]);
-    extern void mem_reg2ovlp(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, bseq1_t *s, mem_alnreg_v *a);
 	worker_t *w = (worker_t*)data;
 	worker12_context_t *context = (worker12_context_t*)opaque_context;
 
@@ -1969,12 +1977,6 @@ void worker12_pre_fast(void *data, void *opaque_context, int l_pos, int r_pos,
         }
     }
 
-    mem_pestat_t pes[4];
-    if (w->opt->flag&MEM_F_PE) { // infer insert sizes if not provided
-        if (pes0) memcpy(pes, pes0, 4 * sizeof(mem_pestat_t));
-        else mem_pestat(w->opt, w->bns->l_pac, l_pos, r_pos, w->regs, pes, s_ids);
-    }
-
     if (!(w->opt->flag&MEM_F_PE)) {
         swbwa_cpe_profile_start(SWBWA_CPE_PROFILE_SAM_FORMAT);
         for(int sid = l_pos; sid < r_pos; sid++) {
@@ -1989,24 +1991,40 @@ void worker12_pre_fast(void *data, void *opaque_context, int l_pos, int r_pos,
             sam_lens[i] = cpe_sam_len;
         }
         swbwa_cpe_profile_stop(SWBWA_CPE_PROFILE_SAM_FORMAT);
+    } else if (pes) {
+        worker12_finish_pe(w, l_pos, r_pos, sam_lens, cpe_sams, pes);
     } else {
-        swbwa_cpe_profile_start(SWBWA_CPE_PROFILE_SAM_FORMAT);
-        for(int sid = l_pos; sid < r_pos; sid++) {
-            int i = sid;
-            bseq1_t tmp_seq[2];
-            for (int id = 0; id < 2; id++) {
-                tmp_seq[id] = w->seqs[i<<1|id];
-            }
-            mem_sam_pe(w->opt, w->bns, w->pac, pes, (w->n_processed>>1) + i, tmp_seq, &w->regs[i<<1]);
-            free(w->regs[i<<1|0].a); free(w->regs[i<<1|1].a);
-            for(int id = 0; id < 2; id++) {
-                int cpe_sam_len = strlen(tmp_seq[id].sam);
-                cpe_sams[i<<1|id] = tmp_seq[id].sam;
-                sam_lens[i<<1|id] = cpe_sam_len;
-            }
+        for (int i = l_pos; i < r_pos; ++i) {
+            samples[i] = swbwa_insert_sample(w->opt, w->bns->l_pac, &w->regs[2*i]);
+#if SWBWA_CPE_LDM_ALLOC
+            for (int j = 2*i; j < 2*i+2; ++j)
+                w->regs[j].a = swbwa_ldm_persist(w->regs[j].a);
+#endif
         }
-        swbwa_cpe_profile_stop(SWBWA_CPE_PROFILE_SAM_FORMAT);
     }
+}
+
+void worker12_finish_pe(void *data, int l_pos, int r_pos, int *sam_lens,
+                        char **cpe_sams, const mem_pestat_t *pes)
+{
+    worker_t *w = (worker_t *)data;
+    extern int mem_sam_pe(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, const mem_pestat_t pes[4], uint64_t id, bseq1_t s[2], mem_alnreg_v a[2]);
+    swbwa_cpe_profile_start(SWBWA_CPE_PROFILE_SAM_FORMAT);
+    for(int sid = l_pos; sid < r_pos; sid++) {
+        int i = sid;
+        bseq1_t tmp_seq[2];
+        for (int id = 0; id < 2; id++) {
+            tmp_seq[id] = w->seqs[i<<1|id];
+        }
+        mem_sam_pe(w->opt, w->bns, w->pac, pes, (w->n_processed>>1) + i, tmp_seq, &w->regs[i<<1]);
+        free(w->regs[i<<1|0].a); free(w->regs[i<<1|1].a);
+        for(int id = 0; id < 2; id++) {
+            int cpe_sam_len = strlen(tmp_seq[id].sam);
+            cpe_sams[i<<1|id] = tmp_seq[id].sam;
+            sam_lens[i<<1|id] = cpe_sam_len;
+        }
+    }
+    swbwa_cpe_profile_stop(SWBWA_CPE_PROFILE_SAM_FORMAT);
 }
 
 int worker12_packed_sam(const void *data)

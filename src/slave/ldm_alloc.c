@@ -372,6 +372,21 @@ void *swbwa_auto_calloc(size_t count, size_t size, unsigned site)
     return ptr;
 }
 
+/* A vector surviving a host-side reduction must not borrow LDM across
+ * launches. Leave existing heap allocations on their owning CPE. */
+void *swbwa_ldm_persist(void *ptr)
+{
+    ldm_allocator_t *a = allocators[_MYID];
+    int slot = ptr ? local_slot(a, ptr) : -1;
+    if (slot < 0) return ptr;
+    size_t size = a->sizes[slot];
+    void *next = cpe_pool_malloc(size);
+    if (!next) swbwa_cpe_fail(SWBWA_CPE_ERR_ALLOC_FAILED, (long)size, slot, 94);
+    memcpy(next, ptr, size);
+    release_slot(a, (unsigned)slot);
+    return next;
+}
+
 void swbwa_auto_free(void *ptr)
 {
     ldm_allocator_t *a = allocators[_MYID];

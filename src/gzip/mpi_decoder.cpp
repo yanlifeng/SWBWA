@@ -322,7 +322,7 @@ struct swbwa_mpi_decoder {
     std::unique_ptr<unsigned char[]> input;
     size_t input_size = 0;
     uint64_t input_base = 0;
-    unsigned gap_repair_limit = 8;
+    unsigned gap_repair_limit = 0;
     HistoryMode history_mode = HistoryMode::Serial;
     std::unique_ptr<unsigned char[]> bytes;
     size_t bytes_size = 0;
@@ -344,14 +344,6 @@ struct swbwa_mpi_decoder {
             throw std::runtime_error("invalid gzip path");
         if (options) config = *options;
         else swbwa_mpi_decoder_config_init(&config, 384);
-        if (const char *setting = std::getenv("SWBWA_GZIP_GAP_REPAIR_LIMIT")) {
-            char *end = nullptr;
-            errno = 0;
-            const long value = std::strtol(setting, &end, 10);
-            if (errno || end == setting || *end || value < 0 || value > 64)
-                throw std::runtime_error("gzip gap repair limit must be 0..64");
-            gap_repair_limit = unsigned(value);
-        }
         if (const char *setting = std::getenv("SWBWA_GZIP_PARALLEL_HISTORY")) {
             if (std::strcmp(setting, "0") && std::strcmp(setting, "1") && std::strcmp(setting, "2"))
                 throw std::runtime_error("SWBWA_GZIP_PARALLEL_HISTORY must be 0, 1 or 2");
@@ -382,6 +374,16 @@ struct swbwa_mpi_decoder {
         }
         metrics.initial_batch_jobs = job_count(capacity);
         if (!metrics.initial_batch_jobs) throw std::runtime_error("initial job does not fit memory/decoded budget");
+        if (const char *setting = std::getenv("SWBWA_GZIP_GAP_REPAIR_LIMIT")) {
+            char *end = nullptr;
+            errno = 0;
+            const long value = std::strtol(setting, &end, 10);
+            if (errno || end == setting || *end || value < 0 || value > 64)
+                throw std::runtime_error("gzip gap repair limit must be 0..64");
+            gap_repair_limit = unsigned(value);
+        } else {
+            gap_repair_limit = default_gap_repair_limit(unsigned(ranks), unsigned(metrics.initial_batch_jobs));
+        }
 
         std::array<char, 4097> root_path{};
         if (rank == 0) std::memcpy(root_path.data(), path, std::strlen(path));
@@ -476,55 +478,69 @@ struct swbwa_mpi_decoder {
                      Chain &chain, unsigned count, unsigned anchor) {
         if (!gap_repair_limit) return;
         AccumulateTime timer(metrics.gap_repair_s);
-        for (unsigned attempt = 0; attempt < gap_repair_limit; ++attempt) {
-            std::array<uint64_t, 2> request{};
+        unsigned remaining = gap_repair_limit;
+        bool blocked = false;
+        while (remaining) {
+            RepairRequests requests{};
             double phase = MPI_Wtime();
-            if (!rank) {
-                const size_t id = repair_slot(all_meta, plan, chain, unsigned(ranks), count,
-                    anchor, cursor / 8 * 8, config.chunk_bytes * 8);
-                if (id != all_meta.size()) request = {{id + 1, chain.cursor}};
-            }
+            if (!rank && !blocked)
+                plan_repairs(requests, remaining, all_meta, plan, chain, unsigned(ranks), count,
+                             anchor, cursor / 8 * 8, config.chunk_bytes * 8);
             metrics.metadata_local_s += MPI_Wtime() - phase;
             phase = MPI_Wtime();
-            mpi_check(MPI_Bcast(request.data(), request.size(), MPI_UINT64_T, 0, comm));
+            mpi_check(MPI_Bcast(requests.data(), 2 * remaining, MPI_UINT64_T, 0, comm));
             metrics.metadata_mpi_s += MPI_Wtime() - phase;
-            if (!request[0]) break;
-            const size_t id = size_t(request[0] - 1), j = id % count;
-            const int owner = int(id / count);
-            Meta replacement{};
-            if (rank == owner) {
-                phase = MPI_Wtime();
+            if (!requests[0][0]) break;
+
+            phase = MPI_Wtime();
+            std::vector<swbwa_codec_job> retries;
+            std::vector<unsigned> indices;
+            unsigned n = 0;
+            for (; n < remaining && requests[n][0]; ++n) {
+                const size_t id = size_t(requests[n][0] - 1), j = id % count;
+                if (int(id / count) != rank) continue;
                 ++metrics.discarded_jobs;
                 if (local_meta[j][OK]) metrics.discarded_output_bytes += local_meta[j][BYTES];
-                std::vector<swbwa_codec_job> retry(1, jobs[j]);
-                retry[0].start_bit = size_t(request[1] - local_meta[j][BASE]);
-                retry[0].known_start = 2;
-                retry[0].dictionary = nullptr; retry[0].dictionary_size = 0;
-                metrics.prepare_s += MPI_Wtime() - phase;
-                // The prefix proves this bit position, but its dictionary is
-                // still unknown. Decode to markers; normal RESOLVE supplies it.
-                launch(retry, false);
-                phase = MPI_Wtime();
-                jobs[j] = retry[0];
-                describe(jobs[j], local_meta[j]);
-                replacement = local_meta[j];
-                ++metrics.gap_repair_jobs;
-                metrics.gap_repair_ok += replacement[OK];
-                metrics.metadata_local_s += MPI_Wtime() - phase;
+                indices.push_back(n);
+                retries.push_back(jobs[j]);
+                auto &retry = retries.back();
+                retry.start_bit = size_t(requests[n][1] - local_meta[j][BASE]);
+                retry.known_start = 2; // Explicit bit position, history still unresolved.
+                retry.dictionary = nullptr;
+                retry.dictionary_size = 0;
             }
+            metrics.prepare_s += MPI_Wtime() - phase;
+            launch(retries, false);
+
             phase = MPI_Wtime();
-            mpi_check(MPI_Bcast(replacement.data(), FIELDS, MPI_UINT64_T, owner, comm));
+            std::array<Meta, MAX_REPAIRS> local{}, replacements;
+            for (size_t i = 0; i < retries.size(); ++i) {
+                const unsigned slot = indices[i];
+                const size_t j = size_t(requests[slot][0] - 1) % count;
+                jobs[j] = retries[i];
+                describe(jobs[j], local_meta[j]);
+                local[slot] = local_meta[j];
+                ++metrics.gap_repair_jobs;
+                metrics.gap_repair_ok += local[slot][OK];
+            }
+            metrics.metadata_local_s += MPI_Wtime() - phase;
+            phase = MPI_Wtime();
+            // Each slot has exactly one owner; all other ranks contribute zero.
+            mpi_check(MPI_Reduce(local.data(), replacements.data(), n * FIELDS,
+                                 MPI_UINT64_T, MPI_SUM, 0, comm));
             metrics.metadata_mpi_s += MPI_Wtime() - phase;
             phase = MPI_Wtime();
             if (!rank) {
-                all_meta[id] = replacement;
+                for (unsigned i = 0; i < n; ++i)
+                    all_meta[size_t(requests[i][0] - 1)] = replacements[i];
+                // Only a contiguous chain starting at the proven anchor can
+                // commit. A bad guess can cost a retry, never skip a gap.
                 chain = select(all_meta, plan, unsigned(ranks), count, anchor,
                                cursor, decoded, source->size() * 8, capacity);
+                blocked = !replacements[0][OK];
             }
+            remaining -= n;
             metrics.metadata_local_s += MPI_Wtime() - phase;
-            // A very long block can require more capacity. Commit the proven
-            // prefix and let the regular next-epoch anchor grow its budget.
-            if (!replacement[OK]) break;
         }
     }
 
@@ -904,6 +920,20 @@ extern "C" int swbwa_mpi_decoder_open(MPI_Comm comm, const char *path,
         // Do not free the duplicated communicator here: a peer may be blocked
         // in init. The required caller-side Abort reclaims MPI resources.
         if (error && size) std::snprintf(error, size, "%s", e.what());
+        return -1;
+    }
+}
+
+extern "C" int swbwa_mpi_decoder_prefetch_first(swbwa_mpi_decoder *decoder) {
+    if (!decoder || decoder->failed) return -1;
+    try {
+        if (decoder->epoch) throw std::logic_error("first read requested after decoding started");
+        const auto window = decoder->input_window();
+        decoder->source->prefetch(window.base, window.bytes);
+        return 0;
+    } catch (const std::exception &e) {
+        decoder->failed = true;
+        std::snprintf(decoder->error, sizeof(decoder->error), "%s", e.what());
         return -1;
     }
 }

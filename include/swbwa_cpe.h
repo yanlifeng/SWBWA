@@ -33,6 +33,7 @@ typedef struct {
     char **sam_records;
     int *sam_lengths;
     const mem_pestat_t *pes;
+    uint64_t *insert_samples;
     int *sequence_ids;
     long *profile_counters;
     swbwa_matesw_profile_t *matesw_profile;
@@ -51,8 +52,15 @@ typedef struct {
     const swbwa_fastq_partition_t *fastq_partitions;
     long long formatted_buffer_size;
     long formatted_read_counts[SWBWA_CPE_COUNT];
+    int64_t *pe_base_counts;
+    const struct swbwa_pe_block *pe_input;
+    bseq1_t *pe_destination;
     /* Bytes handed out by the CPE bump allocator, sampled per batch. */
     long pool_high_water[SWBWA_CPE_COUNT];
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    size_t system_live[SWBWA_CPE_COUNT];
+    size_t system_peak[SWBWA_CPE_COUNT];
+#endif
     /* LDM bytes still held after a batch (should be zero) and the batch peak. */
     long ldm_outstanding[SWBWA_CPE_COUNT];
     long ldm_peak[SWBWA_CPE_COUNT];

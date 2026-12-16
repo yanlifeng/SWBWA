@@ -170,10 +170,13 @@ extern "C" {
 	 */
     void mem_process_seqs(const mem_opt_t *opt, const bwt_t *bwt, const bntseq_t *bns, const uint8_t *pac, int64_t n_processed, int n, bseq1_t *seqs, const mem_pestat_t *pes0);
 
+    struct swbwa_pe_block;
+    void swbwa_format_pe_block(struct swbwa_pe_block *block, char *r1, char *r2, long long size);
     void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntseq_t *bns, const uint8_t *pac, int64_t n_processed, int *n2, bseq1_t **seqs,
                              char* block_buffer, char* block_buffer2, long long block_size, long long block_size2, const mem_pestat_t *pes0,
                              int **sam_lengths_out,
-                             const swbwa_fastq_partition_t *partitions, size_t *packed_bytes_out);
+                             const swbwa_fastq_partition_t *partitions, size_t *packed_bytes_out,
+                             const struct swbwa_pe_block *formatted);
     /* sam_lengths_out: optional, caller-owned. partitions: borrowed until return.
      * packed_bytes_out requests contiguous, non-NUL SAM slices for this batch. */
 	/**
@@ -221,6 +224,7 @@ extern "C" {
 	 * @param pes    inferred insert size distribution (output)
 	 */
 	void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n, const mem_alnreg_v *regs, mem_pestat_t pes[4]);
+	void swbwa_pestat_samples(const mem_opt_t *opt, int pairs, const uint64_t *samples, mem_pestat_t pes[4]);
 
 #ifdef __cplusplus
 }

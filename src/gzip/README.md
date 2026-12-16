@@ -269,13 +269,20 @@ Before abandoning the rest of an epoch, the decoder can repair the job at that
 gap, using the exact start bit established by the preceding job. The repair
 starts with history markers, not an invented dictionary; the existing ordered
 dictionary propagation and RESOLVE provide the actual bytes. No extra input
-read or symbol-buffer allocation is required. `SWBWA_GZIP_GAP_REPAIR_LIMIT`
-sets a shared budget of 0..64 repair attempts across all ranks per decoder
-epoch (default 8, 0 disables). All ranks must agree.
+read or symbol-buffer allocation is required. All ranks share one repair budget
+per decoder epoch. By default, the decoder allows one attempt per 384 candidate
+slots in the initial grid (round up, minimum 8, maximum 64). Grid width is
+the communicator size times the initial jobs per rank after memory limits.
+For example, 64 ranks with 384 jobs each and 384 ranks with 64 jobs each
+both get 64 attempts. Set `SWBWA_GZIP_GAP_REPAIR_LIMIT` to override this
+choice (0..64, 0 disables repairs). All ranks must agree.
 Larger budgets can retain more of a wide speculative job grid instead of
-repeating its uncommitted suffix in the next epoch. Each repair still requires
-coordination, so compare end-to-end time as well as accepted/discarded jobs;
-more repairs do not unconditionally improve throughput.
+repeating its uncommitted suffix in the next epoch. A round broadcasts the
+confirmed gap and possible later gaps inferred from adjacent job endpoints.
+Each rank retries its own slots together, then a reduction collects only the
+replacement metadata. These hints consume the same budget. The decoder reruns
+chain selection from the confirmed anchor; a hint that does not join cannot
+advance the stream even if decoding at that bit position succeeded.
 If a repair needs more output capacity, only the old proven prefix is committed;
 normal next-epoch anchor growth still handles long blocks. CRC/ISIZE checks are
 unchanged. `repair.total_s` is inclusive of backend/MPI time, not an extra phase
@@ -660,7 +667,11 @@ one and block its bounded ordered-output FIFO, so it is deliberately avoided.
 With `SWBWA_GZIP_EARLY_FIRST=1`, a logical cycle first publishes up to `ranks`
 frontier chunks, returns them, and prepares its ticket-only suffix on the next
 Reader call. At the default ready limit this is one early wave plus three
-stealable waves. The refill barrier protects source fetch completion, not
+stealable waves. If a full wave of the suffix is already available, the
+Reader publishes all complete waves before starting another decode epoch.
+For paired files the first R2 read can overlap the first R1 decode, within
+Stage 1 and subject to the regular prefetch limit.
+The refill barrier protects source fetch completion, not
 alignment completion: delivered allocations survive subsequent publications.
 All Get destinations are allocated before issuing requests, and one flush per
 contacted source completes both mates' outstanding Gets before parsing.

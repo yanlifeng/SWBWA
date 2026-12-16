@@ -93,6 +93,25 @@ The supported build variables are:
 | `OUTPUT_RMA_ONLY` | `0`, `1` (MPI single-file profiling only) | `0` |
 | `DISCARD_HASH_BYTES` | nonnegative byte count; `0` hashes complete blobs | `0` |
 
+For a separate allocation-profiling build, enable `HOST_MALLOC_STATS=1`.
+`[SWBWA heap]` reports peak live host requests (`host_peak`, bytes), including
+the entire pool backing allocation once. Do not add `pool_used`. During
+alignment, `joint_observed` samples host plus CPE system allocations at phase
+boundaries; `cpe_upper` sums independent CPE system peaks. These are application
+heap metrics, not RSS. They exclude stacks, LDM, unwrapped libraries and allocator
+overhead. Profiling changes allocation cost and should not be used for timing.
+Set `SWBWA_HEAP_TRACE=1` to trace host changes of at least 64 KiB since the last
+event on a node-local monotonic clock. Merge co-located ranks by timestamp, not
+by adding rank peaks. For MPI set `SWBWA_RANK_REPORT_PREFIX` to a fresh prefix;
+each rank opens its own `.heapNNNNNN.log` to avoid interleaving. Check
+`errors`, `unmatched` and `dropped` before use.
+
+`CPE_ALLOCATOR=pool` reserves 24 MiB of main memory per CPE (9 GiB for
+384 CPEs), separate from on-chip LDM. PE batches without `-I` keep candidate
+vectors alive between two CPE passes. Check the per-batch `[CPE pool]`
+high-water mark with `-v 4` before reducing the pool via
+`EXTRA_CPPFLAGS=-DSWBWA_CPE_POOL_BYTES_PER_CPE=...` (bytes).
+
 `float16_32` is experimental and is not SAM-equivalent to the default integer
 kernel. `CPE_PROFILE=1` needs an installed LWPF3 library (`LWPF3_DIR`); profiling
 and detailed runtime diagnostics are disabled unless explicitly requested.
@@ -125,7 +144,8 @@ bash build.sh 6 EXEC_MODE=cgs_cross CPE_ALLOCATOR=pool USE_MPI=0 GZIP_INPUT=1
 
 The default `SWBWA_GZIP_READER=rapid` uses the CPEs without a prebuilt index or
 a preliminary full serial decompression. Set `SWBWA_GZIP_READER=zlib` for a
-serial MPE decoder control. `-K` still sizes decoded FASTQ batches per CG;
+serial MPE decoder control. Except for non-MPI PE insert inference (see below),
+`-K` sizes decoded FASTQ batches per CG;
 the compressed discovery interval is separate. Decoding and alignment share
 the CPE runtime and cannot execute simultaneously. Their queue wait is
 reported separately. All existing SAM generation/output paths are retained.
@@ -226,7 +246,28 @@ count on successful close. It does not sort and creates no output file.
 It cannot be combined with MPI, discard or output-RMA-only benchmarking.
 See [streaming validation](docs/SAM_STREAM_MD5.md).
 
-For dynamic plain FASTQ input, the default `MPI_EXACT_READ_INDEX=0` skips the full-file
+For PE without `-I`, set the same `-K` on both programs (e.g. `-K 10000000`).
+It counts sequence bases across both mates, not FASTQ bytes per CG. A batch
+includes the pair that reaches the threshold. Without `-K`, the threshold is
+10 million bases times `-t`. Insert statistics are inferred once per batch.
+This applies to plain input and to non-MPI gzip. MPI gzip retains its decoded
+byte target and estimates a record count; its inferred PE batches can differ.
+Plain PE retains the requirement that mate files have matching byte layouts.
+Reduce `-K` if a batch exceeds the CPE formatting or read-count limits.
+
+For non-MPI plain PE without `-I`, thresholds of at least 1,048,576 bases
+decouple reads from alignment batches. The reader aligns byte blocks to record
+boundaries. During formatting, CPEs count bases across both mates. The processor
+uses these subtotals to find the partition containing the cutoff and checks
+individual lengths only there. Batches spanning blocks copy descriptors, not
+sequences or qualities. Stage 2 includes `PE physical formatting and batch assembly`;
+waiting for input is reported separately. Smaller thresholds retain reader-side batching.
+
+SE needs no matching `-K`. For plain MPI SE and inferred PE, the reader
+automatically indexes global read ordinals before alignment. For inferred PE
+it scans both mates; static ranges and dynamic tickets preserve whole batches,
+even in the tail. This adds startup I/O. For PE with a fixed `-I`, `-K`
+still sizes FASTQ bytes per CG and the default `MPI_EXACT_READ_INDEX=0` skips the full-file
 record-index scan and uses byte offsets to seed alignment tie-breaking. Ordered
 output still preserves input order, but tied alignment choices can differ from
 the reference SAM. Build with `MPI_EXACT_READ_INDEX=1` for strict SAM MD5 checks:

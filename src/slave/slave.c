@@ -10,6 +10,7 @@
 #include "bwamem.h"
 #include "swbwa_config.h"
 #include "swbwa_cpe.h"
+#include "swbwa_pe_batch.h"
 #include "swbwa_cpe_profile.h"
 #if SWBWA_ENABLE_CODEC
 #include "../gzip/codec_job.h"
@@ -127,6 +128,9 @@ void __assert(const char *assertion, const char *file, int line,
 static void swbwa_cpe_publish_pool_usage(swbwa_cpe_task_t *task)
 {
     task->pool_high_water[_MYID] = cpe_pool_high_water();
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    swbwa_cpe_heap_snapshot(task->system_live, task->system_peak);
+#endif
     task->ldm_outstanding[_MYID] = swbwa_ldm_outstanding();
     task->ldm_peak[_MYID] = swbwa_ldm_peak();
     task->ldm_refusals[_MYID] = swbwa_ldm_refusals();
@@ -340,6 +344,10 @@ static int format_fastq_partition(swbwa_cpe_task_t *params)
     long long output_begin;
     long long output_end;
     int is_paired = params->fastq_size[1] > 0;
+    int64_t *bases = params->pe_base_counts ? params->pe_base_counts + _MYID : NULL;
+    if (params->pe_input)
+        return swbwa_pe_gather(params->pe_input, params->pe_destination,
+                               params->work_item_count, _MYID, SWBWA_CPE_COUNT);
 
     if (params->fastq_partitions != NULL) {
         const swbwa_fastq_partition_t part = params->fastq_partitions[_MYID];
@@ -351,7 +359,7 @@ static int format_fastq_partition(swbwa_cpe_task_t *params)
                            is_paired ? part.end[1] - part.begin[1] : 0,
                            params->formatted_buffer[0] + output_begin,
                            is_paired ? params->formatted_buffer[1] + output_begin : NULL,
-                           output_chunk_size, params->worker_data, &part);
+                           output_chunk_size, params->worker_data, &part, NULL);
     }
 
     if (params->fastq_size[0] < SWBWA_CPE_COUNT * (1 << 10)) {
@@ -359,10 +367,10 @@ static int format_fastq_partition(swbwa_cpe_task_t *params)
             return format_seqs(params->fastq_buffer[0], params->fastq_size[0],
                                params->fastq_buffer[1], params->fastq_size[1],
                                params->formatted_buffer[0], params->formatted_buffer[1],
-                               params->formatted_buffer_size, params->worker_data, NULL);
+                               params->formatted_buffer_size, params->worker_data, NULL, bases);
         }
         return format_seqs(NULL, 0, NULL, 0, NULL, NULL, 0,
-                           params->worker_data, NULL);
+                           params->worker_data, NULL, bases);
     }
 
     input_chunk_size = (params->fastq_size[0] + SWBWA_CPE_COUNT - 1) /
@@ -386,6 +394,13 @@ static int format_fastq_partition(swbwa_cpe_task_t *params)
     output_end = output_begin + output_chunk_size;
     if (output_end > params->formatted_buffer_size)
         output_end = params->formatted_buffer_size;
+    if (bases) {
+        /* A formatted record is shorter than its raw span. Separate adjacent
+         * writers even when their input boundary is not word-aligned. */
+        output_begin = ((input_begin + 63) & ~63LL) + 64LL * _MYID;
+        output_end = output_begin + (input_end - input_begin);
+        assert(output_end <= params->formatted_buffer_size);
+    }
 
     return format_seqs(params->fastq_buffer[0] + input_begin,
                        input_end - input_begin,
@@ -393,7 +408,7 @@ static int format_fastq_partition(swbwa_cpe_task_t *params)
                        is_paired ? input_end - input_begin : 0,
                        params->formatted_buffer[0] + output_begin,
                        is_paired ? params->formatted_buffer[1] + output_begin : NULL,
-                       output_end - output_begin, params->worker_data, NULL);
+                       output_end - output_begin, params->worker_data, NULL, bases);
 }
 
 void cpe_format_pre_cross(void)
@@ -425,18 +440,27 @@ void swbwa_codec_cross(void)
 }
 #endif
 
-void worker12_s_pre_fast_cross(void) {
-    swbwa_enter_cross_runtime();
-    swbwa_cpe_task_t *para = swbwa_task;
-	void *worker_context;
-#if SWBWA_LDM_UNIFIED
-    swbwa_ldm_set_policy(&para->ldm_policy);
+static void process_alignment_tasks(swbwa_cpe_task_t *para)
+{
+    /* The second PE pass must return to the CPE owning each private vector.
+     * Keep this list intact for the subsequent SAM copy as well. */
+    if (para->insert_samples && para->pes) {
+#if SWBWA_CPE_LDM_ALLOC >= 3
+        swbwa_ldm_allocator_resume();
 #endif
-
-	swbwa_cpe_profile_enter(para->profile_counters);
-	swbwa_matesw_profile_reset();
-	swbwa_cpe_profile_start(SWBWA_CPE_PROFILE_WORKER_ALIGNMENT);
-	worker_context = worker12_context_init(para->worker_data);
+        for (int t = 0; t < task_num[_MYID]; ++t) {
+            int begin = task_list[_MYID][t] * SWBWA_READS_PER_DYNAMIC_TASK;
+            int end = begin + SWBWA_READS_PER_DYNAMIC_TASK;
+            if (end > para->work_item_count) end = para->work_item_count;
+            worker12_finish_pe(para->worker_data, begin, end, para->sam_lengths,
+                               para->sam_records, para->pes);
+        }
+#if SWBWA_CPE_LDM_ALLOC >= 3
+        swbwa_ldm_allocator_suspend();
+#endif
+        return;
+    }
+    void *worker_context = worker12_context_init(para->worker_data);
     reset_work_counter();
 #if SWBWA_USE_CGS
     athread_ssync_node();
@@ -451,14 +475,30 @@ void worker12_s_pre_fast_cross(void) {
         if(r_pos > para->work_item_count) r_pos = para->work_item_count;
 		worker12_pre_fast(para->worker_data, worker_context, l_pos, r_pos,
 		                  _MYID, para->sam_lengths, para->sam_records,
-		                  para->pes, para->sequence_ids);
+		                  para->pes, para->insert_samples);
     }
 	worker12_context_destroy(worker_context);
+}
+
+void worker12_s_pre_fast_cross(void) {
+    swbwa_enter_cross_runtime();
+    swbwa_cpe_task_t *para = swbwa_task;
+#if SWBWA_LDM_UNIFIED
+    swbwa_ldm_set_policy(&para->ldm_policy);
+#endif
+
+	swbwa_cpe_profile_enter(para->profile_counters);
+	swbwa_matesw_profile_reset();
+	swbwa_cpe_profile_start(SWBWA_CPE_PROFILE_WORKER_ALIGNMENT);
+    process_alignment_tasks(para);
 	swbwa_matesw_profile_commit(
 		para->matesw_profile == NULL ? NULL : &para->matesw_profile[_MYID]);
 
     swbwa_cpe_profile_stop(SWBWA_CPE_PROFILE_WORKER_ALIGNMENT);
     swbwa_cpe_profile_exit(para->profile_counters);
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    swbwa_cpe_heap_snapshot(para->system_live, para->system_peak);
+#endif
     return;
 }
 
@@ -581,33 +621,18 @@ void cpe_format_pre(swbwa_cpe_task_t *para)
 }
 
 void worker12_s_pre_fast(swbwa_cpe_task_t *para) {
-	void *worker_context;
 
 	swbwa_cpe_profile_enter(para->profile_counters);
 	swbwa_matesw_profile_reset();
 	swbwa_cpe_profile_start(SWBWA_CPE_PROFILE_WORKER_ALIGNMENT);
-	worker_context = worker12_context_init(para->worker_data);
-    reset_work_counter();
-#if SWBWA_USE_CGS
-    athread_ssync_node();
-#else
-    athread_ssync_array();
-#endif
-    task_num[_MYID] = 0;
-    int block_num = ceil(1.0 * para->work_item_count / SWBWA_READS_PER_DYNAMIC_TASK);
-    for(int i = acquire_task(block_num); i < block_num; i = acquire_task(block_num)) {
-        int l_pos = i * SWBWA_READS_PER_DYNAMIC_TASK;
-        int r_pos = l_pos + SWBWA_READS_PER_DYNAMIC_TASK;
-        if(r_pos > para->work_item_count) r_pos = para->work_item_count;
-		worker12_pre_fast(para->worker_data, worker_context, l_pos, r_pos,
-		                  _MYID, para->sam_lengths, para->sam_records,
-		                  para->pes, para->sequence_ids);
-    }
-	worker12_context_destroy(worker_context);
+    process_alignment_tasks(para);
 	swbwa_matesw_profile_commit(
 		para->matesw_profile == NULL ? NULL : &para->matesw_profile[_MYID]);
     swbwa_cpe_profile_stop(SWBWA_CPE_PROFILE_WORKER_ALIGNMENT);
     swbwa_cpe_profile_exit(para->profile_counters);
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    swbwa_cpe_heap_snapshot(para->system_live, para->system_peak);
+#endif
     swbwa_finish_standard_task(para);
 }
 

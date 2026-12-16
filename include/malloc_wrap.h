@@ -10,6 +10,10 @@ extern "C" {
 
 void swbwa_host_malloc_stats_init(void);
 void swbwa_host_malloc_stats_print(void);
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+void swbwa_host_malloc_stats_cpe(const size_t *live, const size_t *peak,
+                                 const long *pool_used, size_t count);
+#endif
 
 void *wrap_calloc(size_t nmemb, size_t size,
                   const char *file, unsigned int line, const char *func);

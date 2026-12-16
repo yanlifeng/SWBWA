@@ -344,6 +344,10 @@ void swbwa_mpi_gzip_reader::advance(int mate)
     if (s.eof) throw std::logic_error("advance after decoder EOF");
     drain_before_decode();
     const double t0 = MPI_Wtime();
+    // Keep the initial read inside Stage 1, just like subsequent prefetches.
+    if (mates == 2 && mate == 0 && !s.epochs && !streams[1].epochs &&
+        swbwa_mpi_decoder_prefetch_first(streams[1].decoder) < 0)
+        throw std::runtime_error(swbwa_mpi_decoder_error(streams[1].decoder));
     swbwa_mpi_decoded_batch batch = {};
     const int status = swbwa_mpi_decoder_next(s.decoder, &batch);
     if (status < 0) throw std::runtime_error(swbwa_mpi_decoder_error(s.decoder));
@@ -925,6 +929,14 @@ bool swbwa_mpi_gzip_reader::refill_source()
         available = mates == 1 ? a.records : std::min(a.records, b.records);
         eof = a.eof && (mates == 1 || b.eof);
         if (eof || available >= record_limit) break;
+        // Do not hold complete waves behind another collective decode. Every
+        // rank has the same record frontier, so the decision is collective-free.
+        if (!reserve_frontier && available / k >= ready_begin + uint64_t(ranks)) {
+            const uint64_t waves = (available / k - ready_begin) / uint64_t(ranks);
+            limit = ready_begin + waves * uint64_t(ranks);
+            ++source_short_windows;
+            break;
+        }
         // Publish a complete prefix before accumulating a whole nominal window
         // under source skew. Leave at least half the queue budget for decoder
         // overshoot and the other mate; never split an alignment chunk.

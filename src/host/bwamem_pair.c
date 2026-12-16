@@ -39,54 +39,47 @@
 #endif
 
 
-#define MIN_RATIO     0.8
+#include "swbwa_insert.h"
+
 #define MIN_DIR_CNT   10
 #define MIN_DIR_RATIO 0.05
 #define OUTLIER_BOUND 2.0
 #define MAPPING_BOUND 3.0
 #define MAX_STDDEV    4.0
 
-static inline int mem_infer_dir(int64_t l_pac, int64_t b1, int64_t b2, int64_t *dist)
+/* Large PE batches contain many identical integer distances. Reconstruct the
+ * same sorted stream so that even the order of floating-point sums is unchanged. */
+static void sort_insert_sizes(uint64_v *q, int max_ins)
 {
-	int64_t p2;
-	int r1 = (b1 >= l_pac), r2 = (b2 >= l_pac);
-	p2 = r1 == r2? b2 : (l_pac<<1) - 1 - b2; // p2 is the coordinate of read 2 on the read 1 strand
-	*dist = p2 > b1? p2 - b1 : b1 - p2;
-	return (r1 == r2? 0 : 1) ^ (p2 > b1? 0 : 3);
+    if (max_ins > 0 && max_ins <= 65536 && q->n > (size_t)max_ins) {
+        unsigned *counts = calloc((size_t)max_ins + 1, sizeof(*counts));
+        if (counts) {
+            size_t pos = 0;
+            for (; pos < q->n && q->a[pos] <= (uint64_t)max_ins; ++pos)
+                ++counts[q->a[pos]];
+            if (pos == q->n) {
+                pos = 0;
+                for (int d = 0; d <= max_ins; ++d)
+                    for (unsigned n = counts[d]; n; --n) q->a[pos++] = d;
+                free(counts);
+                return;
+            }
+            free(counts);
+        }
+    }
+    ks_introsort_64(q->n, q->a);
 }
 
-static int cal_sub(const mem_opt_t *opt, mem_alnreg_v *r)
-{
-	int j;
-	for (j = 1; j < r->n; ++j) { // choose unique alignment
-		int b_max = r->a[j].qb > r->a[0].qb? r->a[j].qb : r->a[0].qb;
-		int e_min = r->a[j].qe < r->a[0].qe? r->a[j].qe : r->a[0].qe;
-		if (e_min > b_max) { // have overlap
-			int min_l = r->a[j].qe - r->a[j].qb < r->a[0].qe - r->a[0].qb? r->a[j].qe - r->a[j].qb : r->a[0].qe - r->a[0].qb;
-			if (e_min - b_max >= min_l * opt->mask_level) break; // significant overlap
-		}
-	}
-	return j < r->n? r->a[j].score : opt->min_seed_len * opt->a;
-}
-
-void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n, const mem_alnreg_v *regs, mem_pestat_t pes[4])
+static void infer_insert_sizes(const mem_opt_t *opt, int64_t l_pac, int pairs,
+                               const mem_alnreg_v *regs, const uint64_t *samples,
+                               mem_pestat_t pes[4])
 {
 	int i, d, max;
-	uint64_v isize[4];
+	uint64_v isize[4] = {{0}};
 	memset(pes, 0, 4 * sizeof(mem_pestat_t));
-	memset(isize, 0, sizeof(kvec_t(int)) * 4);
-	for (i = 0; i < n>>1; ++i) {
-		int dir;
-		int64_t is;
-		mem_alnreg_v *r[2];
-		r[0] = (mem_alnreg_v*)&regs[i<<1|0];
-		r[1] = (mem_alnreg_v*)&regs[i<<1|1];
-		if (r[0]->n == 0 || r[1]->n == 0) continue;
-		if (cal_sub(opt, r[0]) > MIN_RATIO * r[0]->a[0].score) continue;
-		if (cal_sub(opt, r[1]) > MIN_RATIO * r[1]->a[0].score) continue;
-		if (r[0]->a[0].rid != r[1]->a[0].rid) continue; // not on the same chr
-		dir = mem_infer_dir(l_pac, r[0]->a[0].rb, r[1]->a[0].rb, &is);
-		if (is && is <= opt->max_ins) kv_push(uint64_t, isize[dir], is);
+	for (i = 0; i < pairs; ++i) {
+		uint64_t sample = samples ? samples[i] : swbwa_insert_sample(opt, l_pac, &regs[2*i]);
+		if (sample) kv_push(uint64_t, isize[sample & 3], sample >> 2);
 	}
 	if (bwa_verbose >= 3) fprintf(stderr, "[M::%s] # candidate unique pairs for (FF, FR, RF, RR): (%ld, %ld, %ld, %ld)\n", __func__, isize[0].n, isize[1].n, isize[2].n, isize[3].n);
 	for (d = 0; d < 4; ++d) { // TODO: this block is nearly identical to the one in bwtsw2_pair.c. It would be better to merge these two.
@@ -98,7 +91,7 @@ void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n, const mem_alnreg_v *
 			free(q->a);
 			continue;
 		}
-        ks_introsort_64(q->n, q->a);
+        sort_insert_sizes(q, opt->max_ins);
 		p25 = q->a[(int)(.25 * q->n + .499)];
 		p75 = q->a[(int)(.75 * q->n + .499)];
 		r->low  = (int)(p25 - OUTLIER_BOUND * (p75 - p25) + .499);
@@ -125,6 +118,16 @@ void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n, const mem_alnreg_v *
 		if (pes[d].failed == 0 && isize[d].n < max * MIN_DIR_RATIO) {
 			pes[d].failed = 1;
 		}
+}
+
+void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n, const mem_alnreg_v *regs, mem_pestat_t pes[4])
+{
+    infer_insert_sizes(opt, l_pac, n >> 1, regs, NULL, pes);
+}
+
+void swbwa_pestat_samples(const mem_opt_t *opt, int pairs, const uint64_t *samples, mem_pestat_t pes[4])
+{
+    infer_insert_sizes(opt, 0, pairs, NULL, samples, pes);
 }
 
 int mem_matesw(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, const mem_pestat_t pes[4], const mem_alnreg_t *a, int l_ms, const uint8_t *ms, mem_alnreg_v *ma)

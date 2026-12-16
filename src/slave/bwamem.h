@@ -136,7 +136,7 @@ typedef struct { // This struct is only used for the convenience of API.
 extern "C" {
 #endif
 
-    int format_seqs(char* buffer, long long buffer_size, char* buffer2, long long buffer_size2, char* tmp_buffer, char* tmp_buffer2, long long tmp_buffer_size, void* data, const swbwa_fastq_partition_t *partition);
+    int format_seqs(char* buffer, long long buffer_size, char* buffer2, long long buffer_size2, char* tmp_buffer, char* tmp_buffer2, long long tmp_buffer_size, void* data, const swbwa_fastq_partition_t *partition, int64_t *base_count);
     void worker1_pre_fast(void *data, int i, int tid, mem_alnreg_v* cpe_regs);
     void worker1_fast(void *data, int i, int tid, mem_alnreg_v* cpe_regs);
     void worker2_pre_fast(void *data, int i, int tid, int *sam_lens, char **cpe_sams);
@@ -145,7 +145,9 @@ extern "C" {
     void worker12_context_destroy(void *context);
     void worker12_pre_fast(void *data, void *context, int l_pos, int r_pos,
                            int tid, int *sam_lens, char **cpe_sams,
-                           const mem_pestat_t *pes0, int *s_ids);
+                           const mem_pestat_t *pes, uint64_t *samples);
+    void worker12_finish_pe(void *data, int begin, int end, int *sam_lens,
+                            char **cpe_sams, const mem_pestat_t *pes);
     int worker12_packed_sam(const void *data);
     void worker12_fast(void *data, int l_pos, int r_pos, int tid, int *sam_lens, char **cpe_sams, int* s_ids);
 	smem_i *smem_itr_init(const bwt_t *bwt);
@@ -225,7 +227,6 @@ extern "C" {
 	 * @param regs   region array of size $n; 2i-th and (2i+1)-th elements constitute a pair
 	 * @param pes    inferred insert size distribution (output)
 	 */
-	void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int l_pos, int r_pos, const mem_alnreg_v *regs, mem_pestat_t pes[4], int* s_ids);
 
 #ifdef __cplusplus
 }

@@ -299,10 +299,12 @@ static int fastq_record_is_valid(const char *header, ssize_t header_len,
 
 static void fastq_record_buffer_destroy(swbwa_fastq_record_buffer_t *buffer)
 {
-    free(buffer->header);
-    free(buffer->sequence);
-    free(buffer->plus);
-    free(buffer->quality);
+    /* getline owns these allocations. Pair them with libc free, not
+     * the application's allocation-tracking macro. */
+    (free)(buffer->header);
+    (free)(buffer->sequence);
+    (free)(buffer->plus);
+    (free)(buffer->quality);
     memset(buffer, 0, sizeof(*buffer));
 }
 
@@ -452,15 +454,87 @@ static int64_t find_fastq_boundary(FILE *file, int64_t nominal,
     }
 
 done:
-    free(header);
-    free(sequence);
-    free(plus);
-    free(quality);
+    /* Buffers allocated by getline, as in fastq_record_buffer_destroy. */
+    (free)(header);
+    (free)(sequence);
+    (free)(plus);
+    (free)(quality);
     return result;
 }
 #endif
 
-#if SWBWA_USE_MPI && SWBWA_MPI_EXACT_READ_INDEX
+#if SWBWA_USE_MPI
+/* Only the no -I path needs exact pair batches.  Send boundary metadata,
+ * never reads. Both plain mates already share a byte layout in this reader. */
+static int scan_pair_batches(const char *r1, const char *r2, int64_t target,
+                             int64_t **bytes, int64_t **records)
+{
+    FILE *a = fopen(r1, "rb"), *b = fopen(r2, "rb");
+    swbwa_fastq_record_buffer_t buf = {0};
+    int count = 0, capacity = 0, result = -1, eof = 0;
+    int64_t n = 0, pos = 0, bases = 0;
+
+    if (!a || !b) goto done;
+    for (;;) {
+        if (!count || bases >= target || eof) {
+            if (count == capacity) {
+                if (capacity > INT_MAX / 2) goto done;
+                capacity = capacity ? capacity * 2 : 64;
+                int64_t *p = realloc(*bytes, sizeof(**bytes) * capacity);
+                if (!p) goto done;
+                *bytes = p;
+                p = realloc(*records, sizeof(**records) * capacity);
+                if (!p) goto done;
+                *records = p;
+            }
+            (*bytes)[count] = pos;
+            (*records)[count++] = n;
+            if (eof) break;
+            bases = 0;
+        }
+        int64_t start, end2, len1, len2;
+        int first = read_fastq_record(a, r1, &buf, &start, &pos, &len1);
+        int second = read_fastq_record(b, r2, &buf, &start, &end2, &len2);
+        if (first < 0 || first != second) goto done;
+        if (!first) {
+            if (bases == 0) break;
+            eof = 1; /* append the short final batch */
+            continue;
+        }
+        ++n;
+        if (pos != end2 || !len1 || !len2 ||
+            pos - (*bytes)[count - 1] > SWBWA_CPE_FORMAT_BUFFER_BYTES ||
+            n - (*records)[count - 1] > SWBWA_MAX_READS_PER_BATCH / 2) {
+            fprintf(stderr, "[E::MPI input] incompatible mates or oversized PE batch at byte %" PRId64 "\n", pos);
+            goto done;
+        }
+        bases += len1 + len2;
+    }
+    result = count;
+done:
+    fastq_record_buffer_destroy(&buf);
+    if (a) fclose(a);
+    if (b) fclose(b);
+    return result;
+}
+
+static int64_t pair_batch_index(const char *r1, const char *r2, int64_t target,
+                                int64_t **bytes, int64_t **records)
+{
+    int count = mpi_rank == 0 ? scan_pair_batches(r1, r2, target, bytes, records) : 0;
+    if (MPI_Bcast(&count, 1, MPI_INT, 0, MPI_COMM_WORLD) != MPI_SUCCESS || count < 1)
+        return -1;
+    if (mpi_rank != 0) {
+        *bytes = malloc(sizeof(**bytes) * count);
+        *records = malloc(sizeof(**records) * count);
+        if (!*bytes || !*records) swbwa_mpi_abort("cannot allocate PE batch index");
+    }
+    if (MPI_Bcast(*bytes, count, MPI_INT64_T, 0, MPI_COMM_WORLD) != MPI_SUCCESS ||
+        MPI_Bcast(*records, count, MPI_INT64_T, 0, MPI_COMM_WORLD) != MPI_SUCCESS)
+        return -1;
+    return count - 1;
+}
+
 static int scan_fastq_record_offsets(
     FILE *file, const char *path, const int64_t *boundaries,
     int64_t boundary_count, int64_t *record_offsets)
@@ -764,15 +838,31 @@ void swbwa_mpi_abort(const char *message)
 }
 
 int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
-                          swbwa_fastq_range_t *range)
+                          int64_t pair_bases, swbwa_fastq_range_t *range)
 {
 #if SWBWA_USE_MPI
     int status = 0;
     int64_t *boundaries = NULL;
     int64_t file_size = 0;
-#if SWBWA_MPI_EXACT_READ_INDEX
     int64_t *record_offsets = NULL;
-#endif
+    const int exact = SWBWA_MPI_EXACT_READ_INDEX || !read2_path;
+    if (pair_bases && read2_path) {
+        int64_t n = pair_batch_index(read1_path, read2_path, pair_bases,
+                                     &boundaries, &record_offsets);
+        if (n >= 0) {
+            int64_t first = n * mpi_rank / mpi_size;
+            int64_t end = n * (mpi_rank + 1) / mpi_size;
+            range->chunk_id = -1;
+            range->start = boundaries[first];
+            range->end = boundaries[end];
+            range->file_size = boundaries[n];
+            range->first_record = record_offsets[first];
+            range->record_count = record_offsets[end] - range->first_record;
+        }
+        free(boundaries);
+        free(record_offsets);
+        return n < 0 ? -1 : 0;
+    }
 
     if (mpi_rank == 0) {
         int i;
@@ -820,8 +910,7 @@ int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
                     boundaries[i] = boundaries[i - 1];
             }
         }
-#if SWBWA_MPI_EXACT_READ_INDEX
-        if (status == 0) {
+        if (status == 0 && exact) {
             record_offsets = calloc((size_t)mpi_size + 1,
                                     sizeof(*record_offsets));
             if (record_offsets == NULL ||
@@ -830,58 +919,47 @@ int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
                     record_offsets) != 0)
                 status = -1;
         }
-#endif
         if (file != NULL) fclose(file);
     }
 
     MPI_Bcast(&status, 1, MPI_INT, 0, MPI_COMM_WORLD);
     if (status != 0) {
         free(boundaries);
-#if SWBWA_MPI_EXACT_READ_INDEX
         free(record_offsets);
-#endif
         return -1;
     }
     MPI_Bcast(&file_size, 1, MPI_INT64_T, 0, MPI_COMM_WORLD);
     if (mpi_rank != 0) {
         boundaries = malloc(((size_t)mpi_size + 1) * sizeof(*boundaries));
         if (boundaries == NULL) swbwa_mpi_abort("cannot allocate FASTQ boundary table");
-#if SWBWA_MPI_EXACT_READ_INDEX
-        record_offsets = malloc(
-            ((size_t)mpi_size + 1) * sizeof(*record_offsets));
-        if (record_offsets == NULL)
-            swbwa_mpi_abort("cannot allocate FASTQ record-offset table");
-#endif
+        if (exact) {
+            record_offsets = malloc(((size_t)mpi_size + 1) * sizeof(*record_offsets));
+            if (record_offsets == NULL)
+                swbwa_mpi_abort("cannot allocate FASTQ record-offset table");
+        }
     }
     MPI_Bcast(boundaries, mpi_size + 1, MPI_INT64_T, 0, MPI_COMM_WORLD);
-#if SWBWA_MPI_EXACT_READ_INDEX
-    if (MPI_Bcast(record_offsets, mpi_size + 1, MPI_INT64_T, 0,
+    if (exact && MPI_Bcast(record_offsets, mpi_size + 1, MPI_INT64_T, 0,
                   MPI_COMM_WORLD) != MPI_SUCCESS) {
         free(boundaries);
         free(record_offsets);
         return -1;
     }
-#endif
 
     range->chunk_id = -1;
     range->start = boundaries[mpi_rank];
     range->end = boundaries[mpi_rank + 1];
     range->file_size = file_size;
 
-#if SWBWA_MPI_EXACT_READ_INDEX
-    range->first_record = record_offsets[mpi_rank];
-    range->record_count =
-        record_offsets[mpi_rank + 1] - record_offsets[mpi_rank];
+    range->first_record = exact ? record_offsets[mpi_rank] : 0;
+    range->record_count = exact ? record_offsets[mpi_rank + 1] - range->first_record : 0;
     free(record_offsets);
-#else
-    range->first_record = 0;
-    range->record_count = 0;
-#endif
     free(boundaries);
 #else
     int64_t file_size;
 
     (void)read2_path;
+    (void)pair_bases;
     file_size = fastq_file_size(read1_path);
     if (file_size < 0) return -1;
     range->chunk_id = -1;
@@ -973,17 +1051,15 @@ static int scheduler_chunk_range(int64_t index, swbwa_fastq_range_t *range)
         errno = EINVAL;
         return -1;
     }
-    nominal_start = chunk_nominal_offset(index);
-    nominal_end = chunk_nominal_offset(index + 1);
+    nominal_start = nominal_end = 0;
 
     memset(range, 0, sizeof(*range));
-#if SWBWA_MPI_EXACT_READ_INDEX
     if (chunk_scheduler.chunk_boundaries != NULL) {
         range->start = chunk_scheduler.chunk_boundaries[index];
         range->end = chunk_scheduler.chunk_boundaries[index + 1];
-    } else
-#endif
-    {
+    } else {
+        nominal_start = chunk_nominal_offset(index);
+        nominal_end = chunk_nominal_offset(index + 1);
         range->start = find_fastq_boundary(chunk_scheduler.boundary_file,
                                            nominal_start,
                                            chunk_scheduler.file_size);
@@ -1000,17 +1076,14 @@ static int scheduler_chunk_range(int64_t index, swbwa_fastq_range_t *range)
     }
     range->file_size = chunk_scheduler.file_size;
     range->chunk_id = index;
-#if SWBWA_MPI_EXACT_READ_INDEX
     if (chunk_scheduler.record_offsets != NULL) {
         range->first_record = chunk_scheduler.record_offsets[index];
         range->record_count = chunk_scheduler.record_offsets[index + 1] -
                               chunk_scheduler.record_offsets[index];
     }
-#endif
     return 0;
 }
 
-#if SWBWA_MPI_EXACT_READ_INDEX
 static int build_exact_chunk_index(void)
 {
     int value_count;
@@ -1065,11 +1138,10 @@ static int build_exact_chunk_index(void)
     return MPI_Bcast(chunk_scheduler.record_offsets, value_count, MPI_INT64_T,
                      0, MPI_COMM_WORLD) == MPI_SUCCESS ? 0 : -1;
 }
-#endif
 
 int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
                                    const char *read2_path,
-                                   int64_t bytes_per_cg,
+                                   int64_t bytes_per_cg, int64_t pair_bases,
                                    int debug_enabled,
                                    swbwa_fastq_range_t *assigned_range,
                                    int64_t *chunk_count)
@@ -1123,9 +1195,9 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
 
     {
         int global_status = 0;
-        int64_t local_values[4];
-        int64_t min_values[4];
-        int64_t max_values[4];
+        int64_t local_values[5];
+        int64_t min_values[5];
+        int64_t max_values[5];
 
         if (MPI_Allreduce(&local_status, &global_status, 1, MPI_INT, MPI_MAX,
                           MPI_COMM_WORLD) != MPI_SUCCESS || global_status != 0)
@@ -1134,15 +1206,17 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
         local_values[1] = chunk_scheduler.chunk_bytes;
         local_values[2] = requested_tail_percent;
         local_values[3] = requested_fine_tail_waves;
-        if (MPI_Allreduce(local_values, min_values, 4, MPI_INT64_T, MPI_MIN,
+        local_values[4] = read2_path ? pair_bases : -1;
+        if (MPI_Allreduce(local_values, min_values, 5, MPI_INT64_T, MPI_MIN,
                           MPI_COMM_WORLD) != MPI_SUCCESS ||
-            MPI_Allreduce(local_values, max_values, 4, MPI_INT64_T, MPI_MAX,
+            MPI_Allreduce(local_values, max_values, 5, MPI_INT64_T, MPI_MAX,
                           MPI_COMM_WORLD) != MPI_SUCCESS)
             goto fail;
         if (min_values[0] != max_values[0] ||
             min_values[1] != max_values[1] ||
             min_values[2] != max_values[2] ||
-            min_values[3] != max_values[3]) {
+            min_values[3] != max_values[3] ||
+            min_values[4] != max_values[4]) {
             if (mpi_rank == 0)
                 fprintf(stderr,
                         "[E::MPI input] ranks disagree on FASTQ size, chunk"
@@ -1152,7 +1226,13 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
         }
     }
 
-    if (chunk_scheduler.file_size != 0) {
+    if (pair_bases && read2_path) {
+        chunk_scheduler.chunk_count = pair_batch_index(
+            read1_path, read2_path, pair_bases,
+            &chunk_scheduler.chunk_boundaries, &chunk_scheduler.record_offsets);
+        if (chunk_scheduler.chunk_count < 0) goto fail;
+        local_status = 0;
+    } else if (chunk_scheduler.file_size != 0) {
         chunk_scheduler.tail_percent = requested_tail_percent;
         chunk_scheduler.fine_tail_waves = requested_fine_tail_waves;
 
@@ -1281,13 +1361,13 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
             goto fail;
     }
 
-#if SWBWA_MPI_EXACT_READ_INDEX
-    if (build_exact_chunk_index() != 0) goto fail;
-    if (chunk_scheduler.boundary_file != NULL) {
-        fclose(chunk_scheduler.boundary_file);
-        chunk_scheduler.boundary_file = NULL;
+    if (!chunk_scheduler.chunk_boundaries && (SWBWA_MPI_EXACT_READ_INDEX || !read2_path)) {
+        if (build_exact_chunk_index() != 0) goto fail;
+        if (chunk_scheduler.boundary_file != NULL) {
+            fclose(chunk_scheduler.boundary_file);
+            chunk_scheduler.boundary_file = NULL;
+        }
     }
-#endif
 
     chunk_scheduler.local_ticket = 0;
     chunk_scheduler.next_queue = mpi_rank;
@@ -1319,11 +1399,9 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
     assigned_range->file_size = chunk_scheduler.file_size;
     assigned_range->start = 0;
     assigned_range->end = chunk_scheduler.file_size;
-#if SWBWA_MPI_EXACT_READ_INDEX
     if (chunk_scheduler.record_offsets != NULL)
         assigned_range->record_count =
             chunk_scheduler.record_offsets[chunk_scheduler.chunk_count];
-#endif
     *chunk_count = chunk_scheduler.chunk_count;
     chunk_scheduler.opened = 1;
     return 0;

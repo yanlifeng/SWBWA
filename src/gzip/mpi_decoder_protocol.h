@@ -40,6 +40,15 @@ struct Chain {
     bool final;
 };
 
+// The budget is shared by the whole grid, not replicated per rank. Allow
+// one repair per node's worth of candidates, retaining the small-grid floor.
+inline unsigned default_gap_repair_limit(unsigned ranks, unsigned jobs_per_rank) {
+    constexpr unsigned jobs_per_node = 384;
+    const uint64_t slots = uint64_t(ranks) * jobs_per_rank;
+    const uint64_t nodes = (slots + jobs_per_node - 1) / jobs_per_node;
+    return unsigned(std::max<uint64_t>(8, std::min<uint64_t>(64, nodes)));
+}
+
 inline size_t repair_slot(const std::vector<Meta> &metas, const std::vector<Plan> &plan,
                           const Chain &chain, unsigned ranks, unsigned count,
                           unsigned anchor, uint64_t begin, uint64_t stride_bits) {
@@ -53,6 +62,38 @@ inline size_t repair_slot(const std::vector<Meta> &metas, const std::vector<Plan
     if (plan[id][0] || !m[PRESENT] || chain.cursor < m[BASE] || chain.cursor >= m[LIMIT])
         return metas.size();
     return id;
+}
+
+constexpr unsigned MAX_REPAIRS = 64;
+using RepairRequests = std::array<std::array<uint64_t, 2>, MAX_REPAIRS>;
+static_assert(sizeof(RepairRequests) == 2 * MAX_REPAIRS * sizeof(uint64_t),
+              "repair requests must be contiguous");
+
+// The first restart is proven. Further starts are hints from independent
+// DISCOVER jobs. Only select() may promote a hint to a confirmed boundary.
+inline void plan_repairs(RepairRequests &requests, unsigned remaining,
+                         const std::vector<Meta> &metas, const std::vector<Plan> &plan,
+                         const Chain &chain, unsigned ranks, unsigned count,
+                         unsigned anchor, uint64_t begin, uint64_t stride_bits) {
+    if (!remaining || remaining > requests.size())
+        throw std::runtime_error("invalid gap repair budget");
+    const size_t first = repair_slot(metas, plan, chain, ranks, count, anchor, begin, stride_bits);
+    if (first == metas.size()) return;
+    requests[0] = {{first + 1, chain.cursor}};
+    unsigned n = 1;
+    const size_t start = (chain.cursor - begin) / stride_bits;
+    for (size_t slot = start + 1; slot < metas.size() && n < remaining; ++slot) {
+        const size_t id = (size_t(anchor) * count + slot) % metas.size();
+        const auto &prev = metas[(id + metas.size() - 1) % metas.size()];
+        const auto &m = metas[id];
+        if (!prev[PRESENT] || !prev[OK]) continue;
+        if (prev[FINAL]) break;
+        if (!m[PRESENT] || plan[id][0]) continue;
+        const uint64_t hint = prev[END];
+        if (hint < m[BASE] || hint >= m[LIMIT] || hint - m[BASE] >= stride_bits) continue;
+        if (m[OK] && m[START] <= hint && hint <= m[START_MAX]) continue;
+        requests[n++] = {{id + 1, hint}};
+    }
 }
 
 inline Chain select(const std::vector<Meta> &metas, std::vector<Plan> &plan,

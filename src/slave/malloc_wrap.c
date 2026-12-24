@@ -21,6 +21,9 @@ struct pool_bitmap {
 
 struct swbwa_segment_tree {
     int *tree;
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    uint32_t *requested;
+#endif
     int seg_size;
     int leaf_offset;
     char *start_address;
@@ -61,6 +64,26 @@ int next_tree_sizes[SWBWA_CPE_COUNT][SWBWA_ALLOC_SIZE_CLASS_COUNT];
 static char *pool_starts[SWBWA_CPE_COUNT];
 static size_t pool_offsets[SWBWA_CPE_COUNT];
 static size_t pool_sizes[SWBWA_CPE_COUNT];
+
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+/* One counter for system, pool and oversized spill allocations. Neither
+ * allocator metadata nor size-class rounding is part of the payload. */
+static size_t heap_live[SWBWA_CPE_COUNT], heap_peak[SWBWA_CPE_COUNT];
+
+static void account_resize(size_t old, size_t size)
+{
+    const int id = _MYID;
+    assert(heap_live[id] >= old);
+    heap_live[id] = heap_live[id] - old + size;
+    if (heap_peak[id] < heap_live[id]) heap_peak[id] = heap_live[id];
+}
+
+void swbwa_cpe_heap_snapshot(size_t *live, size_t *peak)
+{
+    live[_MYID] = heap_live[_MYID];
+    peak[_MYID] = heap_peak[_MYID];
+}
+#endif
 
 #if SWBWA_LDM_UNIFIED
 static unsigned bitmap_modes[SWBWA_CPE_COUNT];
@@ -343,6 +366,10 @@ static struct swbwa_segment_tree *build_segment_tree(int bind_length, int seg_si
     now_tree->seg_size = seg_size;
     int tree_size = seg_size << 1;
     now_tree->tree = (int *) l_calloc(tree_size * sizeof(int), 1);
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    /* Keep payload alignment and size classes intact, also in bitmap mode. */
+    now_tree->requested = l_calloc((seg_size + 1) & ~1, sizeof(uint32_t));
+#endif
 #if SWBWA_LDM_UNIFIED
     if (bitmap_modes[_MYID]) {
         /* Keep the payload and tree capacity unchanged. Only the free-index
@@ -446,11 +473,11 @@ static int segment_index(struct swbwa_segment_tree *now_tree, int bind_length, v
     return ((char *)free_address - now_tree->start_address) / bind_length + 1;
 }
 
-static void *pool_malloc(size_t size) {
+static void *pool_malloc(size_t request) {
 
     if (SWBWA_ALLOC_INITIALIZED == 0) allocator_init();
 
-    /* size is clamped to [4, 2^18] by cpe_pool_malloc. */
+    size_t size = request < 4 ? 4 : request;
     int length_type = 32 - __builtin_clz((unsigned int)(size - 1)) - 2;
 
     assert(length_type >= 0 && length_type < SWBWA_ALLOC_SIZE_CLASS_COUNT);
@@ -491,43 +518,35 @@ static void *pool_malloc(size_t size) {
 
     assert(find_pos != -1 && first_zero_pos != -1);
 
-    void *res_address = segment_address(SWBWA_ALLOC_TREES[length_type][find_pos], block_sizes[length_type], first_zero_pos);
-    assert(segment_allocation_state(SWBWA_ALLOC_TREES[length_type][find_pos], first_zero_pos) == 0);
-    update_segment_tree(SWBWA_ALLOC_TREES[length_type][find_pos], first_zero_pos, 1);
-
-    return res_address;
+    struct swbwa_segment_tree *tree = SWBWA_ALLOC_TREES[length_type][find_pos];
+    assert(segment_allocation_state(tree, first_zero_pos) == 0);
+    update_segment_tree(tree, first_zero_pos, 1);
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    tree->requested[first_zero_pos - 1] = (uint32_t)request;
+    account_resize(0, request);
+#endif
+    return segment_address(tree, block_sizes[length_type], first_zero_pos);
 }
 
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
-/* Only system allocations need extra accounting. The backing region for
- * the cross-segment pool is already charged once to the host. Keep the
- * SDK allocator's alignment; the profiling header is not payload. */
+/* Preserve SDK alignment; the profiling header is not payload. */
 enum { SYSTEM_HEADER_BYTES = 64 };
-static size_t system_live[SWBWA_CPE_COUNT], system_peak[SWBWA_CPE_COUNT];
-
-void swbwa_cpe_heap_snapshot(size_t *live, size_t *peak)
-{
-    live[_MYID] = system_live[_MYID];
-    peak[_MYID] = system_peak[_MYID];
-}
 
 static void *system_resize(void *ptr, size_t size)
 {
     size_t *base = ptr ? (size_t *)((char *)ptr - SYSTEM_HEADER_BYTES) : NULL;
     size_t old = base ? *base : 0;
-    const int id = _MYID;
     if (size > SIZE_MAX - SYSTEM_HEADER_BYTES) return NULL;
     if (!size && ptr) {
         free(base);
-        system_live[id] -= old;
+        account_resize(old, 0);
         return NULL;
     }
     base = base ? realloc(base, size + SYSTEM_HEADER_BYTES)
                 : malloc(size + SYSTEM_HEADER_BYTES);
     if (!base) return NULL;
     *base = size;
-    system_live[id] = system_live[id] - old + size;
-    if (system_peak[id] < system_live[id]) system_peak[id] = system_live[id];
+    account_resize(old, size);
     return (char *)base + SYSTEM_HEADER_BYTES;
 }
 #endif
@@ -536,8 +555,6 @@ void *cpe_pool_malloc(size_t size) {
 #if SWBWA_ENABLE_HOST_MALLOC_STATS && SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_SYSTEM
     return system_resize(NULL, size);
 #endif
-    if(size < 4) size = 4;
-
     if (size > (1 << (SWBWA_ALLOC_SIZE_CLASS_COUNT + 1))) {
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
         return system_resize(NULL, size);
@@ -569,6 +586,9 @@ void cpe_pool_free(void *ptr) {
     int free_seg_pos = segment_index(SWBWA_ALLOC_TREES[pos1][pos2], block_sizes[pos1], ptr);
     if (segment_allocation_state(SWBWA_ALLOC_TREES[pos1][pos2], free_seg_pos) != 1)
         swbwa_cpe_fail(SWBWA_CPE_ERR_POOL_DOUBLE_FREE, pos1, pos2, free_seg_pos);
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    account_resize(SWBWA_ALLOC_TREES[pos1][pos2]->requested[free_seg_pos - 1], 0);
+#endif
     update_segment_tree(SWBWA_ALLOC_TREES[pos1][pos2], free_seg_pos, -1);
 }
 
@@ -601,13 +621,30 @@ void *cpe_pool_realloc(void *ptr, size_t size) {
     }
 
     size_t old_size = block_sizes[pos1];
+    struct swbwa_segment_tree *tree = SWBWA_ALLOC_TREES[pos1][pos2];
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+    int slot = segment_index(tree, old_size, ptr);
+    size_t old_request = tree->requested[slot - 1];
+    /* Treat realloc as one replacement, just like system_resize. */
+    if (size <= old_size) {
+        account_resize(old_request, size);
+        tree->requested[slot - 1] = (uint32_t)size;
+        return ptr;
+    }
+    account_resize(old_request, 0);
+#endif
     if (size > old_size) {
         void *new_ptr = cpe_pool_malloc(size);
-        if (new_ptr == NULL) return NULL;
+        if (new_ptr == NULL) {
+#if SWBWA_ENABLE_HOST_MALLOC_STATS
+            account_resize(0, old_request);
+#endif
+            return NULL;
+        }
         memcpy(new_ptr, ptr, old_size);
-        int free_seg_pos = segment_index(SWBWA_ALLOC_TREES[pos1][pos2], block_sizes[pos1], ptr);
-        assert(segment_allocation_state(SWBWA_ALLOC_TREES[pos1][pos2], free_seg_pos) == 1);
-        update_segment_tree(SWBWA_ALLOC_TREES[pos1][pos2], free_seg_pos, -1);
+        int free_seg_pos = segment_index(tree, old_size, ptr);
+        assert(segment_allocation_state(tree, free_seg_pos) == 1);
+        update_segment_tree(tree, free_seg_pos, -1);
         return new_ptr;
     }
     return ptr;

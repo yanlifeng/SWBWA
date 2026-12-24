@@ -657,28 +657,41 @@ static inline float16v32 ksw_pair_shift(float16v32 value)
 
 static inline int ksw_pair_zero_mask(float16v32 value)
 {
-	swbwa_ksw_pair_vec_t bits, low, high;
-	intv16 all_bits = -1;
+	swbwa_ksw_pair_vec_t bits;
+	intv16 x;
 
+	/* Word 7 and word 15 each see exactly their own eight words. */
 	bits.values = value;
-	low.words = simd_vandw(bits.words, swbwa_ksw_pair_low_mask);
-	high.words = simd_vandw(
-		bits.words, simd_vxorw(swbwa_ksw_pair_low_mask, all_bits));
-	return (simd_reduc_smaxh(low.values) == (_Float16)0 ? 1 : 0) |
-	       (simd_reduc_smaxh(high.values) == (_Float16)0 ? 2 : 0);
+	x = bits.words;
+	x = simd_vbisw(x, simd_sllx(x, 128));
+	x = simd_vbisw(x, simd_sllx(x, 64));
+	x = simd_vbisw(x, simd_sllx(x, 32));
+	return ((simd_vextw15(simd_sllx(x, 256)) & 0x7fff7fff) == 0) |
+	       (((simd_vextw15(x) & 0x7fff7fff) == 0) << 1);
+}
+
+static inline float16v32 ksw_pair_shift_max(float16v32 v, int n)
+{
+	swbwa_ksw_pair_vec_t u;
+	u.values = v;
+	u.words = simd_sllx(u.words, n);
+	return simd_smaxh(v, u.values);
 }
 
 static inline void ksw_pair_max_values(float16v32 value, int maxima[2])
 {
-	swbwa_ksw_pair_vec_t bits, low, high;
-	intv16 all_bits = -1;
+	swbwa_ksw_pair_vec_t bits;
+	float16v32 bias = (_Float16)1024;
 
-	bits.values = value;
-	low.words = simd_vandw(bits.words, swbwa_ksw_pair_low_mask);
-	high.words = simd_vandw(
-		bits.words, simd_vxorw(swbwa_ksw_pair_low_mask, all_bits));
-	maxima[0] = (int)simd_reduc_smaxh(low.values);
-	maxima[1] = (int)simd_reduc_smaxh(high.values);
+	/* Stop at 16 lanes: the two half maxima are now at lanes 15 and 31.
+	 * For integral scores 0..255, binary16(1024+score) has fraction=score. */
+	value = ksw_pair_shift_max(value, 128);
+	value = ksw_pair_shift_max(value, 64);
+	value = ksw_pair_shift_max(value, 32);
+	value = ksw_pair_shift_max(value, 16);
+	bits.values = simd_vaddh(value, bias);
+	maxima[0] = (simd_vextw15(simd_sllx(bits.words, 256)) >> 16) & 1023;
+	maxima[1] = (simd_vextw15(bits.words) >> 16) & 1023;
 }
 
 static swbwa_ksw_pair_q_t *ksw_qinit_u8_pair(int qlen,
@@ -690,6 +703,7 @@ static swbwa_ksw_pair_q_t *ksw_qinit_u8_pair(int qlen,
 	int tmp;
 	int a, i, lane, pair_in_ldm;
 	_Float16 profile[32] __attribute__((aligned(64)));
+	_Float16 matrix5[25];
 
 	q = NULL;
 	allocation_bytes = sizeof(*q) + 63 +
@@ -720,6 +734,10 @@ static swbwa_ksw_pair_q_t *ksw_qinit_u8_pair(int qlen,
 	}
 	q->shift = 256 - q->shift;
 
+	/* Store signed substitutions. Cap H+S at 255-shift in the DP instead
+	 * of saturating H+(S+shift) and subtracting shift in every cell. */
+	if (m == 5)
+		for (a = 0; a < 25; ++a) matrix5[a] = (_Float16)mat[a];
 	for (a = 0; a < m; ++a) {
 		const int8_t *ma = mat + a * m;
 
@@ -727,10 +745,15 @@ static swbwa_ksw_pair_q_t *ksw_qinit_u8_pair(int qlen,
 			for (lane = 0; lane < SWBWA_KSW_PAIR_LANES; ++lane) {
 				int k = i + lane * q->slen;
 
-				profile[lane] =
-					(_Float16)((k >= qlen ? 0 : ma[query0[k]]) + q->shift);
-				profile[SWBWA_KSW_PAIR_LANES + lane] =
-					(_Float16)((k >= qlen ? 0 : ma[query1[k]]) + q->shift);
+				if (k >= qlen) {
+					profile[lane] = profile[SWBWA_KSW_PAIR_LANES + lane] = 0;
+				} else if (m == 5) {
+					profile[lane] = matrix5[5*a + query0[k]];
+					profile[SWBWA_KSW_PAIR_LANES + lane] = matrix5[5*a + query1[k]];
+				} else {
+					profile[lane] = (_Float16)ma[query0[k]];
+					profile[SWBWA_KSW_PAIR_LANES + lane] = (_Float16)ma[query1[k]];
+				}
 			}
 			simd_load(q->qp[a * q->slen + i], profile);
 		}
@@ -823,9 +846,8 @@ static void ksw_u8_dual_forward(swbwa_ksw_pair_q_t *q, int tlen,
 	float16v32 v_e_del = (_Float16)e_del;
 	float16v32 v_oe_ins = (_Float16)(o_ins + e_ins);
 	float16v32 v_e_ins = (_Float16)e_ins;
-	float16v32 v_shift = (_Float16)q->shift;
 	float16v32 zero = (_Float16)0;
-	float16v32 limit = (_Float16)255;
+	float16v32 limit = (_Float16)(255 - q->shift);
 	float16v32 *H0 = q->H0, *H1 = q->H1, *E = q->E;
 	int slen = q->slen;
 
@@ -860,19 +882,16 @@ static void ksw_u8_dual_forward(swbwa_ksw_pair_q_t *q, int tlen,
 				q->qp[target0[i] * slen + j], score_profile1[j], 0, 1);
 
 			h = simd_sminh(simd_vaddh(h, score), limit);
-			h = simd_smaxh(simd_vsubh(h, v_shift), zero);
+			/* E and F are both nonnegative, so they also floor H at zero. */
 			e = E[j];
 			h = simd_smaxh(h, e);
 			h = simd_smaxh(h, f);
 			row_max = simd_smaxh(row_max, h);
 			H1[j] = h;
-			e = simd_smaxh(simd_vsubh(e, v_e_del), zero);
-			t = simd_smaxh(simd_vsubh(h, v_oe_del), zero);
-			e = simd_smaxh(e, t);
-			E[j] = e;
-			f = simd_smaxh(simd_vsubh(f, v_e_ins), zero);
-			t = simd_smaxh(simd_vsubh(h, v_oe_ins), zero);
-			f = simd_smaxh(f, t);
+			t = simd_smaxh(simd_vsubh(e, v_e_del), simd_vsubh(h, v_oe_del));
+			E[j] = simd_smaxh(t, zero);
+			t = simd_smaxh(simd_vsubh(f, v_e_ins), simd_vsubh(h, v_oe_ins));
+			f = simd_smaxh(t, zero);
 			h = H0[j];
 		}
 		for (k = 0; k < SWBWA_KSW_U8_LANES; ++k) {

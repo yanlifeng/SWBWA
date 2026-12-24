@@ -430,7 +430,9 @@ uint8_t *bns_fetch_seq(const bntseq_t *bns, const uint8_t *pac, int64_t *beg, in
 	uint8_t *seq;
 
 	if (*end < *beg) *end ^= *beg, *beg ^= *end, *end ^= *beg; // if end is smaller, swap
-	assert(*beg <= mid && mid < *end);
+	if (!(*beg <= mid && mid < *end))
+		swbwa_cpe_fail_interval((long)*beg, (long)mid, (long)*end,
+		                        (long)bns->l_pac, (unsigned long)__builtin_return_address(0));
 	*rid = bns_pos2rid(bns, bns_depos(bns, mid, &is_rev));
 	far_beg = bns->anns[*rid].offset;
 	far_end = far_beg + bns->anns[*rid].len;

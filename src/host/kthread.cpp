@@ -241,11 +241,11 @@ public:
         checked(pthread_cond_broadcast(&changed));
         checked(pthread_mutex_unlock(&mutex));
     }
-    void drain()
+    void wait_for_writer(bool owner)
     {
         QueueWait ignored;
         checked(pthread_mutex_lock(&mutex));
-        wait([this] { return writer_done; }, ignored, true);
+        wait([this] { return writer_done; }, ignored, owner);
         checked(pthread_mutex_unlock(&mutex));
     }
 };
@@ -354,6 +354,10 @@ static void reader_thread(ktp_t* p, BatchQueue& queue, PipelineSync& sync)
         queue.push(item);
     }
     queue.close();
+    // Publish EOF immediately, but keep the reader's thread state alive while
+    // queued batches and the final codec calls still run on the CPEs. Only
+    // the processor may service native spawn/join requests during this drain.
+    sync.wait_for_writer(false);
     pipeline_thread_check(pthread_setspecific(reader_processor_key, nullptr));
 }
 
@@ -463,7 +467,7 @@ extern "C" void swbwa_pipeline_batched(void *(*func)(void *, int, void *), void 
     std::thread writer(writer_thread, &aux, std::ref(write_queue), std::ref(sync));
 
     processor_thread(&aux, read_queue, write_queue);
-    sync.drain();
+    sync.wait_for_writer(true);
     reader.join();
     writer.join();
 }

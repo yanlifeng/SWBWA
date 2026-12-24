@@ -69,16 +69,17 @@ FASTQ 格式化始终在 CPE 上执行，没有单独的格式化模式开关。
 | `CPE_ALLOCATOR` | `system`、`pool` | `system` |
 | `HOST_MALLOC_WRAPPER` | `0`、`1` | `1` |
 | `HOST_MALLOC_STATS` | `0`、`1` | `0` |
-| `HOST_MPE_THREADS` | `1`、`6`（六线程须每进程占用整片六个 CG） | `cgs` / `cgs_cross` 为 `6`；`single` 为 `1` |
-| `CPE_KERNEL_OPT` | `0`、`1` | 非 MPI `cgs_cross + pool` 为 `1`，其他为 `0` |
-| `CPE_LDM_MODE` | `0` 全关、`1` 旧分级池、`2` 手工优化、`3` 统一池 | 非 MPI `cgs_cross + pool` 默认 `3`，其他配置默认 `2` |
-| `CPE_DISCARD_DIGEST` | `0`、`1` | 非 MPI `cgs_cross + pool` 且 `OUTPUT_MODE=discard DISCARD_HASH_BYTES=0` 时为 `1`，其他为 `0` |
+| `HOST_MPE_THREADS` | `1`、`6`（六线程须每进程占用整片六个 CG） | `single` 和 `cgs+system` 为 `1`；`cgs+pool` 和 `cgs_cross` 为 `6` |
+| `CPE_KERNEL_OPT` | `0`、`1` | `1` |
+| `CPE_LDM_MODE` | `0` 全关、`1` 旧分级池、`2` 手工优化、`3` 统一池 | `cgs_cross + pool` 均为 `3`，其余为 `2`，与 MPI 开关无关 |
+| `OUTPUT_SINK` | `file`、`hash` | `file` |
+| `CPE_DISCARD_DIGEST` | `0`、`1` | `0` |
 | `USE_MPI` | `0`、`1` | `1` |
 | `GZIP_INPUT` | `0`、`1` | `1` |
 | `GZIP_OUTPUT` | `0`、`1` | `1`；`.gz` 输出名选择 CPE 并行压缩 |
 | `MPI_INPUT_MODE` | `static`、`dynamic` | MPI 构建时为 `dynamic` |
 | `OUTPUT_MODE` | `split`、`single_unordered`、`single_ordered`、`discard` | MPI dynamic 为 `single_ordered`，MPI static 为 `single_unordered`，非 MPI 为 `split` |
-| `MPI_EXACT_READ_INDEX` | `0`、`1` | `0`（plain FASTQ 性能模式） |
+| `MPI_EXACT_READ_INDEX` | `0`、`1` | `1`（精确全局 read 序号） |
 | `MPI_TAIL_PERCENT` | `0..100` | `10` |
 | `KSW_U8_MODE` | `int32_16`、`float16_16`、`float16_32` | `int32_16` |
 | `KSW_I16_MODE` | `scalar_8`、`int32_8` | `int32_8` |
@@ -89,19 +90,23 @@ FASTQ 格式化始终在 CPE 上执行，没有单独的格式化模式开关。
 | `DISCARD_HASH_BYTES` | 非负字节数；`0` 检查完整 SAM blob | `0` |
 
 单独编译 `HOST_MALLOC_STATS=1` 可打开堆内存统计。`[SWBWA heap]` 中的
-`host_peak` 是主核同时存活的申请字节峰值，已经包含整个从核池的预留空间，
-不可再加 `pool_used`。`joint_observed` 在比对阶段边界汇总主核和从核系统堆；
-`cpe_upper` 是从核系统堆各自峰值之和，仅作上界。它们不是 RSS，不含栈、
-LDM、未包装的库和分配器自身开销。统计会影响分配开销，请勿用该版本测性能。
+新日志以 `metric=live_requests` 标识。`host_peak` 是主核尚未释放的申请字节峰值，
+不含从核池预留。系统堆和池均按从核实际请求字节统计，包括退回系统堆的大对象。
+池容量 `pool_backing` 和已划出空间 `pool_used` 仅作诊断，不计入活跃量。
+单进程的峰值下界为 `max(host_peak, joint_observed)`，其中后者在阶段边界采样；
+上界为 `host_peak + cpe_upper`，其中后者为各从核独立峰值之和。
+这不是 RSS，不含栈、LDM、未包装的库和分配器自身开销。统计会在池内增加
+逐槽记账空间并改变分配开销，请勿用该版本测性能。
 运行时设 `SWBWA_HEAP_TRACE=1`，主核存活量相对上一事件变化至少 64 KiB 时
 记录节点本地单调时钟。多个同节点进程按时间合并，不直接加各进程峰值。
 MPI 同时指定未用过的 `SWBWA_RANK_REPORT_PREFIX`，各进程独立写
 `.heapNNNNNN.log`，避免多进程日志交错。使用前确认 `errors`、`unmatched`、`dropped` 均为零。
 
-`CPE_ALLOCATOR=pool` 默认在主存中为每个从核预留 24 MiB（384 个从核共 9 GiB），
-与片上 LDM 预算无关。未指定 `-I` 的双端比对需跨两次从核调用保留候选。建议先用
-`-v 4` 查看各批次的 `[CPE pool]` 最高用量，再决定是否通过编译参数
-`EXTRA_CPPFLAGS=-DSWBWA_CPE_POOL_BYTES_PER_CPE=...` 缩小池容量（单位为字节）。
+`CPE_ALLOCATOR=pool` 在主存中为每个从核预留的空间由 `mem -I` 决定：
+指定时 12 MiB，未指定时 24 MiB（384 个从核分别共 4.5、9 GiB）。
+未指定 `-I` 的双端比对需跨两次从核调用保留候选。此容量与片上 LDM 预算无关。
+用 `-v 4` 查看各批次的 `[CPE pool]` 最高用量。编译参数
+`EXTRA_CPPFLAGS=-DSWBWA_CPE_POOL_BYTES_PER_CPE=...` 可同时覆盖两种默认值（单位为字节）。
 
 `float16_32` 属于实验实现，不保证与默认整数 kernel 的 SAM 等价。
 `CPE_PROFILE=1` 需要已安装的 LWPF3（`LWPF3_DIR`）；默认关闭从核 profiling，
@@ -236,11 +241,11 @@ bash build.sh 8 EXEC_MODE=cgs_cross CPE_ALLOCATOR=pool USE_MPI=0
 单端无需对齐 `-K`。plain MPI 的单端和自动估计的双端会在启动时自动建立全局
 read 序号索引。自动估计时需扫描两端 FASTQ，静态分区、动态领票均保持完整批次，
 不再拆分尾批。这会增加启动 I/O。指定 `-I` 的双端仍按每 CG 的 FASTQ 字节数解释
-`-K`，默认 `MPI_EXACT_READ_INDEX=0` 跳过全文件记录索引扫描，使用
-字节偏移生成比对平分时的选择种子。有序输出仍保持输入顺序，但平分候选的选择可能
-与标准 SAM 不同。严格检查 SAM MD5 时，编译时指定 `MPI_EXACT_READ_INDEX=1`：
-rank 0 会在比对前扫描完整 FASTQ，建立精确的记录前缀索引；其他比对参数也需要与
-基准一致。MPI gzip 在解压过程中始终在线累计精确 global read ID，不受此开关影响，
+`-K`。默认 `MPI_EXACT_READ_INDEX=1` 时，rank 0 在 Pipeline 计时开始前扫描
+R1，建立精确的记录前缀索引。这会增加启动 I/O。显式设置 `MPI_EXACT_READ_INDEX=0`
+可以跳过这次扫描，改用字节偏移作为同分候选的选择种子。有序输出仍保持输入顺序，
+但选中的比对位置可能不同。校验 SAM 时请保留默认值，并确保其他比对参数与基准一致。
+MPI gzip 在解压过程中始终在线累计精确 global read ID，不受此开关影响，
 不需要额外全文件扫描。
 
 动态 MPI 输入在 FASTQ 前 90% 使用配置的大块；最后 10% 使用四分之一大小的尾部块，最后两轮 rank 再使用四分之一大小的细尾块。可通过 `SWBWA_MPI_TAIL_PERCENT=0` 关闭尾部细分，或通过 `SWBWA_MPI_FINE_TAIL_WAVES=0` 保留中等尾部而关闭细尾区域。
@@ -261,11 +266,15 @@ KSW profile 和 mate-dedup 的单次 LDM 上限各为 16 KiB。这不包含完�
 
 `OUTPUT_MODE=discard` 是 profiling 模式，不生成 SAM 文件。默认会对提交到输出接口的非空 SAM 数据计算与顺序无关的 sum/XOR 指纹；只有在测量哈希开销时才建议设置 `SWBWA_DISCARD_HASH=0`。
 
-`CPE_DISCARD_DIGEST` 仅在同时满足
-`EXEC_MODE=cgs_cross CPE_ALLOCATOR=pool USE_MPI=0 OUTPUT_MODE=discard DISCARD_HASH_BYTES=0`
-时默认设为 `1`，其他情况默认 `0`。比较纯核心 stage2 性能或验证最终复制路径时，
-显式设置 `CPE_DISCARD_DIGEST=0`：主核在 stage3 对复制后的最终 SAM 缓冲区计算哈希。
-符合条件时的默认值 `CPE_DISCARD_DIGEST=1` 面向整体 discard 吞吐：
+只排除最终写盘时，保持原有输出模式，构建时指定 `OUTPUT_SINK=hash`，运行时仍指定
+`-o out.sam` 或 `-o out.sam.gz`。程序保留 SAM 打包、gzip 压缩和 MPI 偏移分配，
+不打开目标文件。Writer 对最终字节流按本 rank 的提交顺序计算 CRC32。
+`-v 4` 下，MPI 单文件还输出各区间的 CRC，按文件偏移而非 rank 顺序合并才能得到整文件 CRC。
+常规 chunk 路径额外对未压缩 SAM 计算逐 read 指纹，便于跨格式对照。两项哈希时间均计入
+Pipeline，不能当成真实写盘性能。此模式与 discard、RMA-only、流式 MD5、CPE 摘要互斥。
+输入队列默认 8 个 chunk，可用 `SWBWA_INPUT_QUEUE_CHUNKS=1..8` 覆盖。
+
+可选的 `CPE_DISCARD_DIGEST=1` 面向整体 discard 吞吐：
 哈希移至 stage2 part5 的 CPE 复制 worker，最终 SAM 复制由逐 read 摘要元数据替代。
 报告时分别列出 part3、part5 和 stage3，不将输出工作迁移当作比对算法加速。
 
@@ -310,9 +319,10 @@ Writer 持有压缩结果直到写完，让写盘与后续工作重叠。
 `-v 4` 和 `[SWBWA gzip output ...]` 分别记录主核准备、CPE 执行、运行时等待及 I/O。
 详见 [引擎说明](src/gzip/README.md#parallel-sam-compression)。
 
-`cgs` / `cgs_cross` 默认 `HOST_MPE_THREADS=6`，使用另外五个 MPE 并行完成主核的 SAM
-长度统计、地址分配及输出打包。`single` 默认 `1`；大共享模式也可显式传
-`HOST_MPE_THREADS=1` 关闭辅助线程。六线程配置要求
+`single` 和原生大共享（`cgs+system`）默认 `HOST_MPE_THREADS=1`。
+`cgs+pool` 和 `cgs_cross` 默认使用六个 MPE，由另外五个 MPE 协助完成 SAM
+长度统计、地址分配及输出打包。大共享模式可显式指定 `HOST_MPE_THREADS=1` 或 `6`，
+不受 MPI 开关影响。六线程配置要求
 每个进程独占整片六个 CG，不能在每节点六 rank 的单 CG 模式使用。
 辅助线程不调用 MPI/athread。详见 [chunk 接口与测试](tests/CHUNK_OUTPUT.md)。
 
@@ -338,7 +348,7 @@ Writer 持有压缩结果直到写完，让写盘与后续工作重叠。
 
 ### 单进程 CPE 核心优化
 
-`CPE_KERNEL_OPT=1` 组合启用下列等价实现，默认只针对非 MPI `cgs_cross + pool`：
+`CPE_KERNEL_OPT=1` 默认在所有模式启用下列等价实现：
 
 - SMEM/chain 复用同一段 LDM scratch，不改变 seed 的生命周期和算法顺序。
 - `ksw_extend2()` 的 EH 和 QP 合计不超过 4096 字节时优先放入 LDM；
@@ -365,13 +375,12 @@ SWBWA_DISCARD_HASH=1 bsub -I -b -q q_share -n 1 -cgsp 64 -mpecg 6 \
 算作 CPE 比对加速。正确性检查必须同时匹配 `calls/bytes/sum/xor`，
 并确认 `enabled=1 hash_prefix_bytes=0`。指纹是回归检查，不是无碰撞证明或 SAM MD5。
 
-采用默认 discard 吞吐配置时，用下列命令重新构建，再使用上面的运行命令。
-此配置下 `CPE_KERNEL_OPT` 和 `CPE_DISCARD_DIGEST` 均默认 `1`；FULL 校验覆盖生成的 SAM
+测试 CPE 摘要时，用下列命令重新构建，再使用上面的运行命令。FULL 校验覆盖生成的 SAM
 （`hash_scope=generated_sam`），不验证被跳过的最终复制。
 
 ```bash
 ./build.sh 6 EXEC_MODE=cgs_cross CPE_ALLOCATOR=pool USE_MPI=0 \
-    OUTPUT_MODE=discard DISCARD_HASH_BYTES=0 CPE_PROFILE=0
+    OUTPUT_MODE=discard DISCARD_HASH_BYTES=0 CPE_DISCARD_DIGEST=1 CPE_PROFILE=0
 ```
 
 本机可运行 `bash tests/run_host_checks.sh` 和 `bash tests/run_cpe_kernel_checks.sh`。

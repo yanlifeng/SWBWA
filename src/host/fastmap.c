@@ -56,6 +56,7 @@
 #include "swbwa_io.h"
 #include "swbwa_discard_digest.h"
 #include "swbwa_cpe_profile.h"
+#include "malloc_wrap.h"
 #if SWBWA_ENABLE_CODEC
 #include "swbwa_codec_runtime.h"
 #endif
@@ -1234,19 +1235,19 @@ static int prepare_sequential_fastq_input(const char *read1_path,
 	return 0;
 }
 
-static void init_cpe_allocator(void)
+static void init_cpe_allocator(int fixed_insert)
 {
 #if SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_POOL
-    static char *pool_buffer;
     swbwa_cpe_pool_params_t params;
-
-    pool_buffer = (char*)malloc(SWBWA_CPE_POOL_TOTAL_BYTES);
-    if (pool_buffer == NULL)
-        swbwa_pipeline_fatal(__func__, "failed to allocate CPE malloc buffer: bytes=%lld", (long long)SWBWA_CPE_POOL_TOTAL_BYTES);
-    memset(pool_buffer, 0, SWBWA_CPE_POOL_TOTAL_BYTES);
-    params.buffer = pool_buffer;
-    params.bytes_per_cpe = SWBWA_CPE_POOL_BYTES_PER_CPE;
+    params.buffer = swbwa_host_pool_reserve(fixed_insert);
+    params.bytes_per_cpe = swbwa_host_pool_stride();
+    const size_t bytes = SWBWA_CPE_COUNT * swbwa_host_pool_stride();
+    if (!params.buffer)
+        swbwa_pipeline_fatal(__func__, "failed to allocate CPE malloc buffer: bytes=%zu", bytes);
+    memset(params.buffer, 0, bytes);
     swbwa_cpe_run((void*)slave_state_init, &params);
+#else
+    (void)fixed_insert;
 #endif
 }
 
@@ -1764,7 +1765,7 @@ int main_mem(int argc, char *argv[])
 	if ((file1_ptr && swbwa_io_prepare_reads(swbwa_io_fileno(file1_ptr), input_readers) != 0) ||
 	    (file2_ptr && swbwa_io_prepare_reads(swbwa_io_fileno(file2_ptr), input_readers) != 0))
 		swbwa_pipeline_fatal(__func__, "failed to prepare input handles: %s", strerror(errno));
-	init_cpe_allocator();
+	init_cpe_allocator(aux.pes != NULL);
 	swbwa_cpe_profile_init();
 #if SWBWA_ENABLE_GZIP_INPUT
 	if (gzip_input) {

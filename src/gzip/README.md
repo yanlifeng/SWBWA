@@ -158,10 +158,17 @@ The I/O pool uses the same allocated MPEs but has its own dispatch lock, so a
 blocked filesystem write does not reserve the compute helpers needed by Reader.
 Per-thread syscall time is a
 worker sum; `[SWBWA gzip sink ...] write_wall_s` is elapsed write time.
-Ordered-prefix polling yields after eight unsuccessful probes, using an absolute
-monotonic deadline resilient to interrupted sleeps. `SWBWA_ORDERED_POLL_US=0..1000`
-sets the optional pause (default 0, yield without sleeping). Actual wakeup latency depends
-on the system timer resolution. No CPE/helper mutex is held during the pause.
+Multi-rank online ordered output (gzip input) paces polling by distance from
+the next chunk ID. The immediate successor yields for the first eight polls
+then pauses for 250 us; others pause for 1 ms per outstanding ID, capped at
+32 ms. This limits concurrent requests at rank 0 while its Writer needs MPI.
+With this policy, rank 0's progress thread calls `MPI_Iprobe` up to
+`min(2 * ranks, 128)` times per wakeup to help drain requests after Reader
+leaves its collectives. Other ranks still probe once per wakeup.
+Setting `SWBWA_ORDERED_POLL_US=0..1000` overrides this with the fixed delay
+after eight misses and a single probe per wakeup (0 restores yield-only polling,
+still the default for a known chunk count). Sleeps use absolute monotonic deadlines; actual latency
+depends on timer resolution. No CPE/helper mutex is held during the pause.
 `SWBWA_GZIP_PREFIX_AHEAD=1` is an opt-in ordered-gzip-output experiment. After Processor
 compresses a batch, it submits only its ID and compressed length to a bounded
 metadata worker. The worker publishes the ordered prefix independently of
@@ -299,7 +306,7 @@ reuses speculative decoded bytes. Reports separate source-request bytes from
 cache-reused bytes; neither is a measurement of physical disk traffic.
 
 For threaded pipelines, `SWBWA_INPUT_QUEUE_CHUNKS=1..8` overrides the bounded
-input queue (default 1 for MPI, 4 without MPI). It is independent of the gzip
+input queue (default 8 with or without MPI). It is independent of the gzip
 ready-window size below. Extra queued chunks can overlap refill with alignment,
 but also increase resident memory and advance task claims; deeper is not always
 faster. Writer/SAM ring capacities and buffer lifetime rules do not change.

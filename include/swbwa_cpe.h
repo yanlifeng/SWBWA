@@ -39,7 +39,7 @@ typedef struct {
     swbwa_matesw_profile_t *matesw_profile;
 
     volatile int *completion_flags;
-    volatile long *error_info; /* Cross runtime: CPE_COUNT slots, ERROR_WORDS each. */
+    volatile long *error_info; /* Polled by the MPE: one ERROR_WORDS slot per CPE. */
     void *relocated_gp;
     unsigned long segment_offset;
     void *private_segment_copies;
@@ -58,8 +58,8 @@ typedef struct {
     /* Bytes handed out by the CPE bump allocator, sampled per batch. */
     long pool_high_water[SWBWA_CPE_COUNT];
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
-    size_t system_live[SWBWA_CPE_COUNT];
-    size_t system_peak[SWBWA_CPE_COUNT];
+    size_t heap_live[SWBWA_CPE_COUNT];
+    size_t heap_peak[SWBWA_CPE_COUNT];
 #endif
     /* LDM bytes still held after a batch (should be zero) and the batch peak. */
     long ldm_outstanding[SWBWA_CPE_COUNT];

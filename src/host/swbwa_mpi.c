@@ -38,6 +38,7 @@ typedef struct {
     double progress_seconds;
     double progress_max_seconds;
     double lifetime_seconds;
+    int probe_batch;
     int debug_enabled;
     int stop_requested;
     int failed;
@@ -84,6 +85,7 @@ static int mpi_progress_stop_requested(void)
 static void *mpi_progress_thread_main(void *unused)
 {
     double lifetime_start = mpi_progress_now();
+    int remaining = progress_thread.probe_batch;
 
     (void)unused;
     while (!mpi_progress_stop_requested()) {
@@ -107,7 +109,10 @@ static void *mpi_progress_thread_main(void *unused)
             if (seconds >= 0.100) ++progress_thread.calls_over_100ms;
             if (seconds >= 1.000) ++progress_thread.calls_over_1s;
         }
-        mpi_progress_pause();
+        if (--remaining == 0) {
+            mpi_progress_pause();
+            remaining = progress_thread.probe_batch;
+        }
     }
     progress_thread.lifetime_seconds = mpi_progress_now() - lifetime_start;
     return NULL;
@@ -125,6 +130,7 @@ static void mpi_progress_thread_report_body(void)
             "================ MPI Progress Thread Debug =================\n"
             "  MPI rank: %06d / %06d\n"
             "  lifetime                                      %10.6f s\n"
+            "  MPI_Iprobe batch                              %10d\n"
             "  MPI_Iprobe calls                              %10" PRIu64 "\n"
             "  MPI_Iprobe total                              %10.6f s\n"
             "  MPI_Iprobe average                            %10.3f us\n"
@@ -137,6 +143,7 @@ static void mpi_progress_thread_report_body(void)
             "\n",
             mpi_rank, mpi_size,
             progress_thread.lifetime_seconds,
+            progress_thread.probe_batch,
             progress_thread.progress_calls,
             progress_thread.progress_seconds,
             average_us,
@@ -731,6 +738,10 @@ int swbwa_mpi_progress_thread_start(int debug_enabled)
     progress_thread.progress_seconds = 0.0;
     progress_thread.progress_max_seconds = 0.0;
     progress_thread.lifetime_seconds = 0.0;
+    progress_thread.probe_batch = 1;
+#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    progress_thread.probe_batch = swbwa_output_ordered_progress_batch();
+#endif
     progress_thread.debug_enabled = debug_enabled != 0;
     progress_thread.stop_requested = 0;
     progress_thread.failed = 0;

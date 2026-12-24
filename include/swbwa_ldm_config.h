@@ -8,7 +8,7 @@
 #define SWBWA_CPE_LDM_UNIFIED 3
 
 #ifndef SWBWA_CPE_LDM_MODE
-#if !SWBWA_USE_MPI && SWBWA_USE_CROSS_SEGMENT && SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_POOL
+#if SWBWA_USE_CROSS_SEGMENT && SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_POOL
 #define SWBWA_CPE_LDM_MODE SWBWA_CPE_LDM_UNIFIED
 #else
 #define SWBWA_CPE_LDM_MODE SWBWA_CPE_LDM_MANUAL
@@ -28,8 +28,11 @@
 #define SWBWA_LDM_UNIFIED (SWBWA_CPE_LDM_MODE == SWBWA_CPE_LDM_UNIFIED)
 
 #if SWBWA_CPE_LDM_ALLOC && \
-    (SWBWA_USE_MPI || !SWBWA_USE_CROSS_SEGMENT || SWBWA_CPE_ALLOC_MODE != SWBWA_CPE_ALLOC_POOL)
-#error "CPE LDM pool requires non-MPI cgs_cross+pool"
+    (!SWBWA_USE_CROSS_SEGMENT || SWBWA_CPE_ALLOC_MODE != SWBWA_CPE_ALLOC_POOL)
+#error "CPE LDM pool requires cgs_cross+pool"
+#endif
+#if SWBWA_USE_MPI && SWBWA_CPE_LDM_MODE == SWBWA_CPE_LDM_POOL
+#error "Legacy CPE LDM mode 1 requires non-MPI cgs_cross+pool"
 #endif
 
 /* Include metadata in the tracked budget; cache and stack are separate.

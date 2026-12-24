@@ -9,6 +9,21 @@
 #include "malloc_wrap.h"
 #include "swbwa_mpi.h"
 
+static size_t pool_stride;
+
+/* Reserve once, outside the host payload tracker. CPEs account for the
+ * individual live requests served out of this region, not its capacity. */
+void *swbwa_host_pool_reserve(int fixed_insert)
+{
+    pool_stride = fixed_insert ? SWBWA_CPE_POOL_FIXED_BYTES : SWBWA_CPE_POOL_BYTES_PER_CPE;
+    return malloc(pool_stride * SWBWA_CPE_COUNT);
+}
+
+size_t swbwa_host_pool_stride(void)
+{
+    return pool_stride;
+}
+
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
 #include <stdint.h>
 #include <limits.h>
@@ -207,10 +222,10 @@ static void swbwa_host_malloc_stats_print_body(void)
     read_process_memory_stats(&memory);
     fprintf(trace, "[SWBWA heap] rank=%d host_peak=%zu host_live=%zu"
             " joint_observed=%zu cpe_upper=%zu pool_backing=%llu pool_used=%zu"
-            " unmatched=%zu errors=%zu hwm_kib=%llu events=%zu dropped=%zu\n",
+            " unmatched=%zu errors=%zu hwm_kib=%llu events=%zu dropped=%zu"
+            " metric=live_requests\n",
             swbwa_mpi_rank(), heap.peak, heap.live, heap.joint_peak, heap.cpe_upper,
-            SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_POOL && heap.pool_used
-                ? (unsigned long long)SWBWA_CPE_POOL_TOTAL_BYTES : 0ULL,
+            (unsigned long long)pool_stride * SWBWA_CPE_COUNT,
             heap.pool_used, heap.unmatched, heap.errors, memory.vm_hwm_kib,
             heap.count, heap.dropped);
     for (size_t i = 0; i < heap.count; ++i)

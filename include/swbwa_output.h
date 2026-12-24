@@ -52,6 +52,8 @@ const char *swbwa_output_name(void);
 /* Online inputs publish monotonic chunk IDs without a preliminary count scan.
  * Finish is local, after validated input EOF and after the writer has drained. */
 int swbwa_output_open_online(const char *path, int debug_enabled);
+/* Snapshot at progress-thread startup, before the pipeline can drain. */
+int swbwa_output_ordered_progress_batch(void);
 int swbwa_output_ordered_finish(int64_t chunks);
 /* Reader-only: publish the zero-length prefix for an aligned empty chunk. */
 int swbwa_output_ordered_skip(int64_t id);

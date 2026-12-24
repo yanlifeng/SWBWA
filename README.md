@@ -73,17 +73,18 @@ The supported build variables are:
 | `CPE_ALLOCATOR` | `system`, `pool` | `system` |
 | `HOST_MALLOC_WRAPPER` | `0`, `1` | `1` |
 | `HOST_MALLOC_STATS` | `0`, `1` | `0` |
-| `HOST_MPE_THREADS` | `1`, `6` (full-chip process only) | `6` for `cgs` / `cgs_cross`; `1` for `single` |
-| `CPE_KERNEL_OPT` | `0`, `1` | `1` for non-MPI `cgs_cross + pool`; `0` otherwise |
-| `CPE_LDM_MODE` | `0` off, `1` legacy pool, `2` manual, `3` unified pool | `3` for non-MPI `cgs_cross + pool`, otherwise `2` |
-| `CPE_DISCARD_DIGEST` | `0`, `1` | `1` for non-MPI `cgs_cross + pool` with `OUTPUT_MODE=discard DISCARD_HASH_BYTES=0`; `0` otherwise |
+| `HOST_MPE_THREADS` | `1`, `6` (full-chip process only) | `1` for `single` and `cgs+system`; `6` for `cgs+pool` and `cgs_cross` |
+| `CPE_KERNEL_OPT` | `0`, `1` | `1` |
+| `CPE_LDM_MODE` | `0` off, `1` legacy pool, `2` manual, `3` unified pool | `3` for `cgs_cross + pool` with or without MPI, otherwise `2` |
+| `OUTPUT_SINK` | `file`, `hash` | `file` |
+| `CPE_DISCARD_DIGEST` | `0`, `1` | `0` |
 | `USE_MPI` | `0`, `1` | `1` |
 | `GZIP_INPUT` | `0`, `1` | `1` |
 | `GZIP_OUTPUT` | `0`, `1` | `1`; `.gz` names select parallel CPE compression |
 | `HADA_IO` | `0`, `1` | `0`; enable [runtime HADA selection](docs/HADA_IO.md) for non-MPI runs |
 | `MPI_INPUT_MODE` | `static`, `dynamic` | `dynamic` with MPI |
 | `OUTPUT_MODE` | `split`, `single_unordered`, `single_ordered`, `discard` | MPI dynamic: `single_ordered`; MPI static: `single_unordered`; non-MPI: `split` |
-| `MPI_EXACT_READ_INDEX` | `0`, `1` | `0` (plain FASTQ performance mode) |
+| `MPI_EXACT_READ_INDEX` | `0`, `1` | `1` (exact global read ordinals) |
 | `MPI_TAIL_PERCENT` | `0..100` | `10` |
 | `KSW_U8_MODE` | `int32_16`, `float16_16`, `float16_32` | `int32_16` |
 | `KSW_I16_MODE` | `scalar_8`, `int32_8` | `int32_8` |
@@ -94,23 +95,27 @@ The supported build variables are:
 | `DISCARD_HASH_BYTES` | nonnegative byte count; `0` hashes complete blobs | `0` |
 
 For a separate allocation-profiling build, enable `HOST_MALLOC_STATS=1`.
-`[SWBWA heap]` reports peak live host requests (`host_peak`, bytes), including
-the entire pool backing allocation once. Do not add `pool_used`. During
-alignment, `joint_observed` samples host plus CPE system allocations at phase
-boundaries; `cpe_upper` sums independent CPE system peaks. These are application
-heap metrics, not RSS. They exclude stacks, LDM, unwrapped libraries and allocator
-overhead. Profiling changes allocation cost and should not be used for timing.
+In `[SWBWA heap]` lines marked `metric=live_requests`, `host_peak` counts
+outstanding host requests in bytes, excluding the CPE pool reservation.
+Both CPE allocators count requested bytes until free, including spills to the
+system heap. Neither pool capacity (`pool_backing`) nor carved space
+(`pool_used`) is added to the payload. For one rank, the simultaneous peak
+lies between `max(host_peak, joint_observed)` and `host_peak + cpe_upper`:
+the former uses phase-boundary samples and the latter sums independent peaks.
+This is tracked heap demand, not RSS. It excludes stacks, LDM, unwrapped
+libraries and allocator overhead. Profiling adds per-slot bookkeeping to
+the pool and changes allocation cost; disable it when measuring performance.
 Set `SWBWA_HEAP_TRACE=1` to trace host changes of at least 64 KiB since the last
 event on a node-local monotonic clock. Merge co-located ranks by timestamp, not
 by adding rank peaks. For MPI set `SWBWA_RANK_REPORT_PREFIX` to a fresh prefix;
 each rank opens its own `.heapNNNNNN.log` to avoid interleaving. Check
 `errors`, `unmatched` and `dropped` before use.
 
-`CPE_ALLOCATOR=pool` reserves 24 MiB of main memory per CPE (9 GiB for
-384 CPEs), separate from on-chip LDM. PE batches without `-I` keep candidate
-vectors alive between two CPE passes. Check the per-batch `[CPE pool]`
-high-water mark with `-v 4` before reducing the pool via
-`EXTRA_CPPFLAGS=-DSWBWA_CPE_POOL_BYTES_PER_CPE=...` (bytes).
+`CPE_ALLOCATOR=pool` reserves 12 MiB per CPE with `mem -I` and 24 MiB
+without it (4.5 or 9 GiB for 384 CPEs). PE insert inference retains candidates
+between two CPE passes. The reservation is in main memory, not on-chip LDM.
+Use `-v 4` to inspect the per-batch `[CPE pool]` high-water mark.
+`EXTRA_CPPFLAGS=-DSWBWA_CPE_POOL_BYTES_PER_CPE=...` (bytes) overrides both defaults.
 
 `float16_32` is experimental and is not SAM-equivalent to the default integer
 kernel. `CPE_PROFILE=1` needs an installed LWPF3 library (`LWPF3_DIR`); profiling
@@ -267,12 +272,12 @@ SE needs no matching `-K`. For plain MPI SE and inferred PE, the reader
 automatically indexes global read ordinals before alignment. For inferred PE
 it scans both mates; static ranges and dynamic tickets preserve whole batches,
 even in the tail. This adds startup I/O. For PE with a fixed `-I`, `-K`
-still sizes FASTQ bytes per CG and the default `MPI_EXACT_READ_INDEX=0` skips the full-file
-record-index scan and uses byte offsets to seed alignment tie-breaking. Ordered
-output still preserves input order, but tied alignment choices can differ from
-the reference SAM. Build with `MPI_EXACT_READ_INDEX=1` for strict SAM MD5 checks:
-rank 0 scans the complete FASTQ once before alignment to build exact record
-prefixes. Other alignment settings must also match the reference. MPI gzip
+still sizes FASTQ bytes per CG. By default (`MPI_EXACT_READ_INDEX=1`), rank 0
+scans R1 to build exact record prefixes before the pipeline timer starts.
+This increases startup I/O. Setting `MPI_EXACT_READ_INDEX=0` skips that scan
+and seeds tie-breaking with byte offsets instead. Ordered output preserves
+input order in both modes, but the selected alignments can differ. Keep the
+default for SAM comparisons and match the other alignment settings. MPI gzip
 always accumulates exact global read IDs online while decoding, independently
 of this flag, without an extra full-file scan.
 
@@ -280,12 +285,18 @@ Dynamic MPI input uses the configured large chunks for the first 90% of the FAST
 
 `OUTPUT_MODE=discard` is a profiling mode: it creates no SAM file. By default it hashes each non-empty SAM blob submitted through the output interface and prints per-rank order-independent sum and XOR fingerprints. Set `SWBWA_DISCARD_HASH=0` only when measuring hash overhead itself.
 
-`CPE_DISCARD_DIGEST` defaults to `1` only when all of
-`EXEC_MODE=cgs_cross CPE_ALLOCATOR=pool USE_MPI=0 OUTPUT_MODE=discard DISCARD_HASH_BYTES=0`
-are selected; it defaults to `0` otherwise. Explicitly set `CPE_DISCARD_DIGEST=0`
-for core-only stage 2 timing comparisons and final-copy validation: the MPE
-hashes the copied final SAM buffer in stage 3.
-The eligible default, `CPE_DISCARD_DIGEST=1`, moves hashing to the CPE copy worker
+For a storage-free measurement, keep the normal output mode and build with
+`OUTPUT_SINK=hash`. Use `-o out.sam` or `-o out.sam.gz`. This keeps packing,
+compression and MPI offset allocation, but never opens the output file. The
+writer hashes all final bytes in rank submission order (CRC32). At `-v 4`,
+single-file MPI also reports the CRC of each extent; combine in offset order,
+not rank order, for a file checksum. The regular chunk path additionally hashes
+the uncompressed SAM per read for comparison across layouts. Hashing costs are
+included in the pipeline. This is not disk throughput. Do not combine this
+sink with discard, RMA-only, streaming MD5 or the CPE digest shortcut.
+The input queue defaults to 8 chunks (`SWBWA_INPUT_QUEUE_CHUNKS=1..8`).
+
+The opt-in discard shortcut `CPE_DISCARD_DIGEST=1` moves hashing to the CPE copy worker
 in stage 2 part 5 and replaces the final SAM copy with per-read digest metadata
 for overall discard throughput.
 Keep part 3, part 5, and stage 3 separate when reporting this change.
@@ -319,14 +330,13 @@ fields (`calls`, `bytes`, `sum`, `xor`) against the same-input baseline, with
 full-output correctness check. These fingerprints are order-independent
 regression checks, not a proof of equality or a replacement for SAM MD5.
 
-For the default discard-throughput configuration, rebuild with the following
-command and use the same run command above. Both `CPE_KERNEL_OPT` and
-`CPE_DISCARD_DIGEST` default to `1` here; FULL checking covers generated SAM
+For the discard-throughput shortcut, rebuild with the following
+command and use the same run command above. FULL checking covers generated SAM
 (`hash_scope=generated_sam`), not the skipped final copy.
 
 ```bash
 ./build.sh 6 EXEC_MODE=cgs_cross CPE_ALLOCATOR=pool USE_MPI=0 \
-    OUTPUT_MODE=discard DISCARD_HASH_BYTES=0 CPE_PROFILE=0
+    OUTPUT_MODE=discard DISCARD_HASH_BYTES=0 CPE_DISCARD_DIGEST=1 CPE_PROFILE=0
 ```
 
 ### Parallel Gzip SAM Output
@@ -367,9 +377,10 @@ never combines adjacent input chunks. Global completion order remains unordered;
 use `single_ordered` below when input order is required. The packing allocation grows
 to the largest output chunk; 64 MiB is its initial capacity, not a hard limit.
 
-`cgs` and `cgs_cross` default to `HOST_MPE_THREADS=6`, enabling five additional
-bound MPE helpers for SAM lengths, slice assignment, and packing. `single`
-defaults to `1`; an explicit `HOST_MPE_THREADS=1` also disables helpers in full-chip builds.
+`single` and native BigShare (`cgs+system`) default to `HOST_MPE_THREADS=1`.
+`cgs+pool` and `cgs_cross` default to `6`, enabling five additional bound MPE
+helpers for SAM lengths, slice assignment, and packing. Full-chip builds
+accept an explicit `HOST_MPE_THREADS=1` or `6` regardless of MPI mode.
 Six threads require one full-chip process owning all six CGs, not six independent
 single-CG ranks per node. Helpers do not call MPI or athread. See
 [the chunk output contract and tests](tests/CHUNK_OUTPUT.md).

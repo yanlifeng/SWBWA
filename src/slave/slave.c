@@ -87,7 +87,7 @@ void __attribute__((noreturn, noinline)) swbwa_cross_dispatch(void)
 }
 
 /*
- * Publish a fatal cross-mode CPE condition to the MPE and park this core.
+ * Publish a fatal CPE condition to the polling MPE and park this core.
  * Keep error reporting independent of CPE stdio and its relocated runtime.
  */
 void swbwa_cpe_fail(int code, long a, long b, long c)
@@ -129,7 +129,7 @@ static void swbwa_cpe_publish_pool_usage(swbwa_cpe_task_t *task)
 {
     task->pool_high_water[_MYID] = cpe_pool_high_water();
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
-    swbwa_cpe_heap_snapshot(task->system_live, task->system_peak);
+    swbwa_cpe_heap_snapshot(task->heap_live, task->heap_peak);
 #endif
     task->ldm_outstanding[_MYID] = swbwa_ldm_outstanding();
     task->ldm_peak[_MYID] = swbwa_ldm_peak();
@@ -201,6 +201,20 @@ __uncached long work_counter;
 int task_list[SWBWA_CPE_COUNT][SWBWA_MAX_TASKS_PER_CPE];
 int task_num[SWBWA_CPE_COUNT];
 long cur_id[SWBWA_CPE_COUNT];
+
+void swbwa_cpe_fail_interval(long beg, long mid, long end, long l_pac,
+                             unsigned long caller)
+{
+    if (swbwa_task && swbwa_task->error_info) {
+        volatile long *slot = swbwa_task->error_info + _MYID * SWBWA_CPE_ERROR_WORDS;
+        /* The replay pass walks a saved list instead of claiming new work. */
+        slot[5] = swbwa_task->insert_samples && swbwa_task->pes
+                ? -1 : cur_id[_MYID] * SWBWA_READS_PER_DYNAMIC_TASK;
+        slot[6] = l_pac;
+        slot[7] = (long)caller;
+    }
+    swbwa_cpe_fail(SWBWA_CPE_ERR_REF_INTERVAL, beg, mid, end);
+}
 
 static inline void reset_work_counter(void)
 {
@@ -497,7 +511,7 @@ void worker12_s_pre_fast_cross(void) {
     swbwa_cpe_profile_stop(SWBWA_CPE_PROFILE_WORKER_ALIGNMENT);
     swbwa_cpe_profile_exit(para->profile_counters);
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
-    swbwa_cpe_heap_snapshot(para->system_live, para->system_peak);
+    swbwa_cpe_heap_snapshot(para->heap_live, para->heap_peak);
 #endif
     return;
 }
@@ -621,7 +635,9 @@ void cpe_format_pre(swbwa_cpe_task_t *para)
 }
 
 void worker12_s_pre_fast(swbwa_cpe_task_t *para) {
-
+#if SWBWA_USE_MPI
+    swbwa_task = para;
+#endif
 	swbwa_cpe_profile_enter(para->profile_counters);
 	swbwa_matesw_profile_reset();
 	swbwa_cpe_profile_start(SWBWA_CPE_PROFILE_WORKER_ALIGNMENT);
@@ -631,7 +647,10 @@ void worker12_s_pre_fast(swbwa_cpe_task_t *para) {
     swbwa_cpe_profile_stop(SWBWA_CPE_PROFILE_WORKER_ALIGNMENT);
     swbwa_cpe_profile_exit(para->profile_counters);
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
-    swbwa_cpe_heap_snapshot(para->system_live, para->system_peak);
+    swbwa_cpe_heap_snapshot(para->heap_live, para->heap_peak);
+#endif
+#if SWBWA_USE_MPI
+    swbwa_task = NULL;
 #endif
     swbwa_finish_standard_task(para);
 }

@@ -25,7 +25,7 @@
 #if defined(__sw_host__) && SWBWA_HOST_MPE_THREADS > 1
 #include <athread.h>
 #endif
-#if SWBWA_OUTPUT_RMA_ONLY
+#if SWBWA_OUTPUT_RMA_ONLY || SWBWA_OUTPUT_HASH_SINK
 #include <zlib.h>
 #endif
 
@@ -53,6 +53,9 @@ typedef struct {
     int64_t id, start, end;
     uint64_t offset, bytes;
     int reads;
+#if SWBWA_OUTPUT_HASH_SINK
+    uint32_t crc;
+#endif
 } swbwa_output_extent_t;
 
 typedef struct {
@@ -63,7 +66,12 @@ typedef struct {
     uint64_t submitted_bytes;
     int ring_writers;
     uint64_t ring_batches, ring_segments;
-#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD
+#if SWBWA_OUTPUT_HASH_SINK
+    uint64_t sink_bytes, sam_bytes, sam_calls;
+    uint32_t sink_crc, extent_crc;
+    double sink_seconds, sam_hash_seconds;
+#endif
+#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD || SWBWA_OUTPUT_HASH_SINK
     uint64_t hash_sum;
     uint64_t hash_xor;
 #endif
@@ -127,6 +135,9 @@ typedef struct {
     int64_t ordered_count, last_chunk;
     uint64_t ordered_empty_chunks, ordered_polls;
     unsigned ordered_poll_us;
+    int ordered_adaptive;
+    uint64_t ordered_backoffs;
+    double ordered_max_query_seconds;
     double ordered_wait_seconds;
 #endif
 #endif
@@ -188,7 +199,7 @@ static int discard_hash_enabled(void)
 }
 #endif
 
-#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD || SWBWA_OUTPUT_RMA_ONLY
+#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD || SWBWA_OUTPUT_RMA_ONLY || SWBWA_OUTPUT_HASH_SINK
 static inline uint64_t hash_sam_word(const unsigned char *cursor)
 {
     const uint64_t multiplier = UINT64_C(0xc6a4a7935bd1e995);
@@ -378,8 +389,129 @@ static char *make_split_name(const char *path, int rank)
     return name;
 }
 
+#if SWBWA_OUTPUT_HASH_SINK
+typedef struct {
+    const unsigned char *data;
+    size_t size;
+    uint32_t crc[SWBWA_HOST_MPE_THREADS];
+    size_t bytes[SWBWA_HOST_MPE_THREADS];
+} sink_crc_task;
+
+static void crc_slice(void *arg, int lane, int lanes)
+{
+    sink_crc_task *task = arg;
+    size_t step = task->size / lanes;
+    const unsigned char *data = task->data + step * lane;
+    size_t length = lane == lanes - 1 ? task->size - step * lane : step;
+    uint32_t crc = 0;
+    task->bytes[lane] = length;
+    while (length) {
+        uInt part = length > UINT_MAX ? UINT_MAX : (uInt)length;
+        crc = (uint32_t)crc32(crc, data, part);
+        data += part;
+        length -= part;
+    }
+    task->crc[lane] = crc;
+}
+
+/* Combine slices in byte order, not in worker completion order. MPI ranks
+ * may own disjoint ranges, so retain a separate CRC for each extent. */
+static void hash_output_bytes(const unsigned char *data, size_t length)
+{
+    if (!length) return;
+    double start = output_debug_now();
+    sink_crc_task task = { .data = data, .size = length };
+    if (SWBWA_HOST_MPE_THREADS > 1 && length >= (1u << 20)) {
+        swbwa_host_workers_run_ready(crc_slice, &task);
+        for (int i = 0; i < SWBWA_HOST_MPE_THREADS && task.bytes[i]; ++i)
+            output_state.extent_crc = (uint32_t)crc32_combine(
+                output_state.extent_crc, task.crc[i], (z_off_t)task.bytes[i]);
+    } else if (length <= UINT_MAX) {
+        output_state.extent_crc = (uint32_t)crc32(output_state.extent_crc, data, (uInt)length);
+    } else {
+        crc_slice(&task, 0, 1);
+        output_state.extent_crc = (uint32_t)crc32_combine(
+            output_state.extent_crc, task.crc[0], (z_off_t)length);
+    }
+    output_state.sink_bytes += length;
+    output_state.sink_seconds += output_debug_now() - start;
+}
+
+static void finish_extent_hash(uint64_t bytes)
+{
+    output_state.sink_crc = (uint32_t)crc32_combine(output_state.sink_crc,
+                                                    output_state.extent_crc, (z_off_t)bytes);
+}
+
+/* Extra per-read diagnostics at -v 4 match legacy SAM fingerprints even
+ * across different chunk boundaries and gzip member layouts. */
+typedef struct {
+    const bseq1_t *seqs;
+    const int *lengths;
+    int reads;
+    uint64_t sum[SWBWA_HOST_MPE_THREADS], xors[SWBWA_HOST_MPE_THREADS];
+    uint64_t bytes[SWBWA_HOST_MPE_THREADS], calls[SWBWA_HOST_MPE_THREADS];
+} sam_hash_task;
+
+static void hash_sam_slice(void *arg, int lane, int lanes)
+{
+    sam_hash_task *task = arg;
+    int first = (int64_t)task->reads * lane / lanes;
+    int end = (int64_t)task->reads * (lane + 1) / lanes;
+    uint64_t sum = 0, xors = 0, bytes = 0, calls = 0;
+    for (int i = first; i < end; ++i) {
+        const char *sam = task->seqs[i].sam;
+        if (!sam) continue;
+        size_t length = task->lengths ? (size_t)task->lengths[i] : strlen(sam);
+        uint64_t hash = hash_sam_record(sam, length);
+        sum += hash;
+        xors ^= hash;
+        bytes += length;
+        ++calls;
+    }
+    task->sum[lane] = sum;
+    task->xors[lane] = xors;
+    task->bytes[lane] = bytes;
+    task->calls[lane] = calls;
+}
+
+static void hash_sam_batch(const bseq1_t *seqs, const int *lengths, int reads)
+{
+    double start = output_debug_now();
+    sam_hash_task task = { .seqs = seqs, .lengths = lengths, .reads = reads };
+    swbwa_host_workers_run_ready(hash_sam_slice, &task);
+    for (int i = 0; i < SWBWA_HOST_MPE_THREADS; ++i) {
+        output_state.hash_sum += task.sum[i];
+        output_state.hash_xor ^= task.xors[i];
+        output_state.sam_bytes += task.bytes[i];
+        output_state.sam_calls += task.calls[i];
+    }
+    output_state.sam_hash_seconds += output_debug_now() - start;
+}
+
+static void print_sink_hash(void)
+{
+    fprintf(stderr, "[SWBWA hash sink rank %06d/%06d] disk_writes=0 bytes=%" PRIu64
+            " rank_crc32=0x%08" PRIx32 " hash_s=%.6f sam_hash_s=%.6f\n",
+            swbwa_mpi_rank(), swbwa_mpi_size(), output_state.sink_bytes,
+            output_state.sink_crc, output_state.sink_seconds, output_state.sam_hash_seconds);
+    if (output_state.debug_enabled && !output_state.ring_writers)
+        fprintf(stderr, "[SWBWA output hash rank %06d/%06d] calls=%" PRIu64
+                " bytes=%" PRIu64 " sum=0x%016" PRIx64 " xor=0x%016" PRIx64
+                " enabled=1 hash_prefix_bytes=0\n",
+                swbwa_mpi_rank(), swbwa_mpi_size(), output_state.sam_calls,
+                output_state.sam_bytes, output_state.hash_sum, output_state.hash_xor);
+}
+#endif
+
 static int write_all(int fd, const unsigned char *data, size_t length)
 {
+#if SWBWA_OUTPUT_HASH_SINK
+    output_state.extent_crc = 0;
+    hash_output_bytes(data, length);
+    finish_extent_hash(length);
+    return 0;
+#endif
     if (output_state.stream_md5)
         return swbwa_sam_md5_update(data, length);
     while (length > 0) {
@@ -410,6 +542,9 @@ static int write_all(int fd, const unsigned char *data, size_t length)
 static int pwrite_all(int fd, const unsigned char *data, size_t length,
                       uint64_t offset)
 {
+#if SWBWA_OUTPUT_HASH_SINK
+    return write_all(fd, data, length);
+#endif
     while (length > 0) {
         size_t chunk = length > (size_t)INT_MAX ? (size_t)INT_MAX : length;
         double start = output_debug_now();
@@ -450,15 +585,24 @@ static int mpi_check(int result, const char *operation)
 }
 
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
-static void ordered_poll_pause(uint64_t polls)
+static int ordered_poll_pause(uint64_t polls, uint64_t gap)
 {
     struct timespec deadline;
-    if (polls <= 8 || output_state.ordered_poll_us == 0 ||
-        clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
-        sched_yield();
-        return;
+    unsigned delay = output_state.ordered_poll_us;
+    if (output_state.ordered_adaptive) {
+        /* A tight stream of remote NO_OP requests can keep rank 0 inside
+         * MPI progress, starving its own Writer. Only the immediate successor
+         * gets a short burst of retries; distant Writers need not compete. */
+        delay = gap == 1 ? (polls <= 8 ? 0 : 250)
+                         : (gap < 32 ? (unsigned)gap : 32) * 1000;
+    } else if (polls <= 8) {
+        delay = 0;
     }
-    deadline.tv_nsec += (long)output_state.ordered_poll_us * 1000L;
+    if (!delay || clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+        sched_yield();
+        return 0;
+    }
+    deadline.tv_nsec += (long)delay * 1000L;
     if (deadline.tv_nsec >= 1000000000L) {
         ++deadline.tv_sec;
         deadline.tv_nsec -= 1000000000L;
@@ -466,6 +610,7 @@ static void ordered_poll_pause(uint64_t polls)
     /* Absolute deadlines survive the frequent signals on Sunway. No local
      * dispatch/runtime mutex is held while this writer yields its MPE. */
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL) == EINTR) {}
+    return 1;
 }
 
 /* Global input tickets make each rank's FIFO monotonic. Therefore the first
@@ -473,7 +618,7 @@ static void ordered_poll_pause(uint64_t polls)
 static int reserve_ordered(int64_t id, uint64_t bytes, uint64_t *offset,
                            int record_stats)
 {
-    uint64_t next, polls = 0;
+    uint64_t next, polls = 0, backoffs = 0;
     double start = output_debug_now();
     int result;
 
@@ -487,13 +632,20 @@ static int reserve_ordered(int64_t id, uint64_t bytes, uint64_t *offset,
         /* Exactly one owner publishes each ID. Flush the new byte offset
          * before its ID, so the next owner cannot observe a stale prefix. */
         do {
+            double query_start = record_stats && output_state.debug_enabled ? output_debug_now() : 0;
             result = MPI_Fetch_and_op(NULL, &ready, MPI_UINT64_T, 0, 0,
                                       MPI_NO_OP, output_state.offset_window);
             if (result == MPI_SUCCESS) result = MPI_Win_flush(0, output_state.offset_window);
             if (mpi_check(result, "read online ordered ID") != 0) return -1;
+            if (record_stats && output_state.debug_enabled) {
+                double seconds = output_debug_now() - query_start;
+                if (seconds > output_state.ordered_max_query_seconds)
+                    output_state.ordered_max_query_seconds = seconds;
+            }
             ++polls;
             if (ready > (uint64_t)id) { errno = EINVAL; return -1; }
-            if (ready != (uint64_t)id) ordered_poll_pause(polls);
+            if (ready != (uint64_t)id)
+                backoffs += ordered_poll_pause(polls, (uint64_t)id - ready);
         } while (ready != (uint64_t)id);
         result = MPI_Fetch_and_op(NULL, offset, MPI_UINT64_T, 0, 1,
                                   MPI_NO_OP, output_state.offset_window);
@@ -505,7 +657,7 @@ static int reserve_ordered(int64_t id, uint64_t bytes, uint64_t *offset,
         if (result == MPI_SUCCESS) result = MPI_Win_flush(0, output_state.offset_window);
         if (mpi_check(result, "read ordered prefix") != 0) return -1;
         ++polls;
-        if (*offset == UINT64_MAX) ordered_poll_pause(polls);
+        if (*offset == UINT64_MAX) backoffs += ordered_poll_pause(polls, 0);
     } while (*offset == UINT64_MAX);
     if (*offset > (uint64_t)INT64_MAX - bytes) {
         errno = EOVERFLOW;
@@ -531,6 +683,7 @@ static int reserve_ordered(int64_t id, uint64_t bytes, uint64_t *offset,
         ++output_state.reservation_calls;
         output_state.reserved_bytes += bytes;
         output_state.ordered_polls += polls;
+        output_state.ordered_backoffs += backoffs;
         output_state.ordered_wait_seconds += seconds;
         output_state.reservation_total_seconds += seconds;
         output_state.last_offset = *offset;
@@ -774,6 +927,11 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
     int stream_md5 = md5_option != NULL && strcmp(md5_option, "1") == 0;
     size_t path_length = path ? strlen(path) : 0;
     int gzip = path_length >= 3 && strcmp(path + path_length - 3, ".gz") == 0;
+    if (SWBWA_OUTPUT_HASH_SINK && stream_md5) {
+        fprintf(stderr, "[E::output] streaming MD5 and hash sink are mutually exclusive\n");
+        errno = EINVAL;
+        return -1;
+    }
     if (writers && (writers < 1 || writers > SWBWA_HOST_MPE_THREADS ||
                     !path_length || !strcmp(path, "-") || stream_md5 || gzip ||
                     SWBWA_USE_MPI || SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD)) {
@@ -878,6 +1036,7 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
             }
         }
         output_state.ordered_poll_us = (unsigned)delay;
+        output_state.ordered_adaptive = online && !value && swbwa_mpi_size() > 1;
     }
     output_state.ordered_online = online;
 #else
@@ -940,11 +1099,13 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SPLIT
     output_state.name = make_split_name(path, swbwa_mpi_rank());
     if (output_state.name == NULL) goto fail;
+#if !SWBWA_OUTPUT_HASH_SINK
     output_state.fd = open(output_state.name, O_CREAT | O_WRONLY | O_TRUNC, 0666);
     if (output_state.fd < 0) goto fail;
     output_state.owns_fd = 1;
+#endif
 #elif SWBWA_OUTPUT_SINGLE_FILE
-#if !SWBWA_OUTPUT_RMA_ONLY
+#if !SWBWA_OUTPUT_RMA_ONLY && !SWBWA_OUTPUT_HASH_SINK
     int local_open_failed;
     int local_open_errno;
     int any_open_failed;
@@ -957,7 +1118,7 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
     }
     output_state.name = strdup(path);
     if (output_state.name == NULL) goto fail;
-#if !SWBWA_OUTPUT_RMA_ONLY
+#if !SWBWA_OUTPUT_RMA_ONLY && !SWBWA_OUTPUT_HASH_SINK
     if (swbwa_mpi_rank() == 0) open_flags |= O_TRUNC;
     output_state.fd = open(output_state.name, open_flags, 0666);
     output_state.owns_fd = output_state.fd >= 0;
@@ -1022,10 +1183,12 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
     } else {
         output_state.name = strdup(path);
         if (output_state.name == NULL) goto fail;
+#if !SWBWA_OUTPUT_HASH_SINK
         output_state.fd = swbwa_io_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0666);
         if (output_state.fd < 0) goto fail;
         output_state.owns_fd = 1;
         if (writers && swbwa_io_prepare_writes(output_state.fd, writers)) goto fail;
+#endif
     }
     if (output_state.name == NULL) goto fail;
 #endif
@@ -1115,6 +1278,12 @@ int swbwa_output_write_ring(const char *data, size_t bytes)
         return -1;
     }
     if (bytes > INT64_MAX - output_state.submitted_bytes) { errno = EOVERFLOW; return -1; }
+#if SWBWA_OUTPUT_HASH_SINK
+    if (write_all(output_state.fd, (const unsigned char *)data, bytes)) return -1;
+    output_state.submitted_bytes += bytes;
+    ++output_state.ring_batches;
+    return 0;
+#endif
     while (bytes) {
         sam_write_task task = {0};
         task.data = (const unsigned char *)data;
@@ -1144,6 +1313,14 @@ int swbwa_output_write_ring(const char *data, size_t bytes)
 int swbwa_output_open_online(const char *path, int debug_enabled)
 {
     return output_open(path, debug_enabled, 1, 0);
+}
+
+int swbwa_output_ordered_progress_batch(void)
+{
+    /* Once Reader leaves its collectives the prefix target may be the only
+     * thread servicing peers. Budget two probes per rank, bounded at scale. */
+    if (!output_state.ordered_adaptive || swbwa_mpi_rank() != 0) return 1;
+    return swbwa_mpi_size() < 64 ? 2 * swbwa_mpi_size() : 128;
 }
 
 int swbwa_output_ordered_finish(int64_t chunks)
@@ -1253,7 +1430,15 @@ static void write_gzip_slice(void *opaque, int worker, int workers)
 
 static int write_gzip_vectors(const struct iovec *vectors, unsigned count, uint64_t offset)
 {
-#if SWBWA_OUTPUT_RMA_ONLY
+#if SWBWA_OUTPUT_HASH_SINK
+    (void)offset;
+    uint64_t start = output_state.sink_bytes;
+    output_state.extent_crc = 0;
+    for (unsigned i = 0; i < count; ++i)
+        hash_output_bytes(vectors[i].iov_base, vectors[i].iov_len);
+    finish_extent_hash(output_state.sink_bytes - start);
+    return 0;
+#elif SWBWA_OUTPUT_RMA_ONLY
     (void)vectors; (void)count; (void)offset;
     return 0;
 #else
@@ -1336,6 +1521,9 @@ static int gzip_record_extent(int64_t id, int64_t start, int64_t end,
     extent->reads = reads;
     extent->offset = offset;
     extent->bytes = bytes;
+#if SWBWA_OUTPUT_HASH_SINK
+    extent->crc = output_state.extent_crc;
+#endif
     return 0;
 }
 #endif
@@ -1775,6 +1963,9 @@ static int output_write_chunk(int64_t id, int64_t start, int64_t end,
             extent->start = start;
             extent->end = end;
             extent->reads = reads;
+#if SWBWA_OUTPUT_HASH_SINK
+            extent->crc = bytes ? output_state.extent_crc : 0;
+#endif
             extent->bytes = bytes;
             extent->offset = bytes || SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
                            ? output_state.last_offset : 0;
@@ -1799,6 +1990,10 @@ int swbwa_output_write_prepared_chunk(int64_t id, int64_t start, int64_t end,
                                       int reads, int paired, void *handle)
 {
     int result = output_write_chunk(id, start, end, seqs, sam_lengths, reads, paired, handle);
+#if SWBWA_OUTPUT_HASH_SINK
+    if (!result && seqs && output_state.debug_enabled)
+        hash_sam_batch(seqs, sam_lengths, reads);
+#endif
     int saved = errno;
     int released = swbwa_output_release_prepared_chunk(handle);
     if (result) errno = saved;
@@ -1954,9 +2149,17 @@ static void print_output_debug_report_body(void)
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
     fprintf(stderr, "    ordered prefix polls                         %12" PRIu64 "\n"
                     "    ordered empty chunks                         %12" PRIu64 "\n"
-                    "    ordered poll pause after 8 misses (us)       %12u\n",
+                    "    ordered poll backoffs                        %12" PRIu64 "\n",
             output_state.ordered_polls, output_state.ordered_empty_chunks,
-            output_state.ordered_poll_us);
+            output_state.ordered_backoffs);
+    if (output_state.ordered_online)
+        fprintf(stderr, "    ordered ID query max (s)                     %12.6f\n",
+                output_state.ordered_max_query_seconds);
+    if (output_state.ordered_adaptive)
+        fprintf(stderr, "    ordered poll policy                              adaptive\n");
+    else
+        fprintf(stderr, "    ordered poll pause after 8 misses (us)       %12u\n",
+                output_state.ordered_poll_us);
     print_output_debug_time("ordered prefix wait and publication",
                             output_state.ordered_wait_seconds,
                             output_state.reservation_calls, 6);
@@ -2043,6 +2246,10 @@ static void print_output_debug_report_body(void)
                 " offset=%" PRIu64 " bytes=%" PRIu64 "\n",
                 swbwa_mpi_rank(), swbwa_mpi_size(), extent->id,
                 extent->start, extent->end, extent->reads, extent->offset, extent->bytes);
+#if SWBWA_OUTPUT_HASH_SINK
+        fprintf(stderr, "[SWBWA extent CRC rank %06d/%06d] chunk=%" PRId64 " crc32=0x%08" PRIx32 "\n",
+                swbwa_mpi_rank(), swbwa_mpi_size(), extent->id, extent->crc);
+#endif
     }
 }
 
@@ -2180,6 +2387,20 @@ int swbwa_output_close(void)
     print_discard_hash();
 #else
     output_debug_report();
+#endif
+#if SWBWA_OUTPUT_HASH_SINK
+#if SWBWA_USE_MPI
+    /* Ordered reporting has barriers: all ranks must either print or skip. */
+    {
+        int failed = status != 0, any_failed = 0;
+        result = MPI_Allreduce(&failed, &any_failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if (result != MPI_SUCCESS || any_failed) {
+            if (!status) errno = EIO;
+            status = -1;
+        }
+    }
+#endif
+    if (!status) swbwa_mpi_print_rank_ordered(print_sink_hash);
 #endif
     if (output_state.stream_md5) {
         if (status == 0) status = swbwa_sam_md5_close(stderr);

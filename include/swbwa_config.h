@@ -45,9 +45,8 @@
 #error "SWBWA_USE_MPI must be 0 or 1"
 #endif
 
-/* Make selects the supported default; standalone compilation stays off. */
 #ifndef SWBWA_ENABLE_CPE_KERNEL_OPT
-#define SWBWA_ENABLE_CPE_KERNEL_OPT 0
+#define SWBWA_ENABLE_CPE_KERNEL_OPT 1
 #endif
 
 #if SWBWA_ENABLE_CPE_KERNEL_OPT != 0 && SWBWA_ENABLE_CPE_KERNEL_OPT != 1
@@ -68,7 +67,7 @@
 #endif
 
 #ifndef SWBWA_MPI_EXACT_READ_INDEX
-#define SWBWA_MPI_EXACT_READ_INDEX 0
+#define SWBWA_MPI_EXACT_READ_INDEX 1
 #endif
 
 #if SWBWA_MPI_EXACT_READ_INDEX != 0 && SWBWA_MPI_EXACT_READ_INDEX != 1
@@ -115,6 +114,16 @@
 #error "SWBWA_OUTPUT_RMA_ONLY requires MPI single-file output"
 #endif
 
+#ifndef SWBWA_OUTPUT_HASH_SINK
+#define SWBWA_OUTPUT_HASH_SINK 0
+#endif
+#if SWBWA_OUTPUT_HASH_SINK != 0 && SWBWA_OUTPUT_HASH_SINK != 1
+#error "SWBWA_OUTPUT_HASH_SINK must be 0 or 1"
+#endif
+#if SWBWA_OUTPUT_HASH_SINK && (SWBWA_OUTPUT_RMA_ONLY || SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD || SWBWA_CPE_DISCARD_DIGEST)
+#error "Hash output requires the normal SAM packing and write path"
+#endif
+
 /* Zero hashes each complete SAM blob; a positive limit is profiling only. */
 #ifndef SWBWA_DISCARD_HASH_BYTES
 #define SWBWA_DISCARD_HASH_BYTES 0
@@ -147,17 +156,6 @@
 #define SWBWA_CG_COUNT 6
 #endif
 
-/* Use each owned MPE by default; full-chip helpers verify their CG placement. */
-#ifndef SWBWA_HOST_MPE_THREADS
-#define SWBWA_HOST_MPE_THREADS SWBWA_CG_COUNT
-#endif
-#if SWBWA_HOST_MPE_THREADS != 1 && SWBWA_HOST_MPE_THREADS != 6
-#error "SWBWA_HOST_MPE_THREADS must be 1 or 6"
-#endif
-#if SWBWA_HOST_MPE_THREADS > SWBWA_CG_COUNT
-#error "SWBWA_HOST_MPE_THREADS=6 requires full-chip cgs/cgs_cross execution"
-#endif
-
 #if SWBWA_EXEC_MODE == SWBWA_EXEC_CGS_CROSS
 #define SWBWA_USE_CROSS_SEGMENT 1
 #else
@@ -174,6 +172,21 @@
 #if SWBWA_CPE_ALLOC_MODE != SWBWA_CPE_ALLOC_SYSTEM && \
     SWBWA_CPE_ALLOC_MODE != SWBWA_CPE_ALLOC_POOL
 #error "invalid SWBWA_CPE_ALLOC_MODE"
+#endif
+
+/* Native BigShare uses one MPE unless helpers are explicitly requested. */
+#ifndef SWBWA_HOST_MPE_THREADS
+#if SWBWA_EXEC_MODE == SWBWA_EXEC_CGS && SWBWA_CPE_ALLOC_MODE == SWBWA_CPE_ALLOC_SYSTEM
+#define SWBWA_HOST_MPE_THREADS 1
+#else
+#define SWBWA_HOST_MPE_THREADS SWBWA_CG_COUNT
+#endif
+#endif
+#if SWBWA_HOST_MPE_THREADS != 1 && SWBWA_HOST_MPE_THREADS != 6
+#error "SWBWA_HOST_MPE_THREADS must be 1 or 6"
+#endif
+#if SWBWA_HOST_MPE_THREADS > SWBWA_CG_COUNT
+#error "SWBWA_HOST_MPE_THREADS=6 requires full-chip cgs/cgs_cross execution"
 #endif
 
 #ifndef SWBWA_ENABLE_HOST_MALLOC_WRAPPER
@@ -272,16 +285,16 @@
 #define SWBWA_DEFAULT_FASTQ_BYTES_PER_CG (64LL * 1024 * 300)
 #endif
 
-#if SWBWA_USE_MPI && \
-    SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC
-#define SWBWA_PIPELINE_INPUT_QUEUE_CAPACITY 1
-#else
-#define SWBWA_PIPELINE_INPUT_QUEUE_CAPACITY SWBWA_PIPELINE_QUEUE_CAPACITY
-#endif
+/* Only the reader prefetch queue grows; the SAM ring still bounds the writer. */
+#define SWBWA_PIPELINE_INPUT_QUEUE_CAPACITY 8
 
-#ifndef SWBWA_CPE_POOL_BYTES_PER_CPE
-/* PE insert inference retains candidates until the second CPE pass. */
+#ifdef SWBWA_CPE_POOL_BYTES_PER_CPE
+/* An explicit build-time budget still overrides both runtime choices. */
+#define SWBWA_CPE_POOL_FIXED_BYTES SWBWA_CPE_POOL_BYTES_PER_CPE
+#else
+/* Without -I, PE inference retains candidates until the second CPE pass. */
 #define SWBWA_CPE_POOL_BYTES_PER_CPE (24LL << 20)
+#define SWBWA_CPE_POOL_FIXED_BYTES (12LL << 20)
 #endif
 
 #ifndef SWBWA_CPE_FORMAT_BUFFER_BYTES
@@ -299,9 +312,8 @@
     (1LL * SWBWA_CPE_COUNT * SWBWA_CPE_POOL_BYTES_PER_CPE)
 
 /*
- * CPE-side failure reporting. In cross mode use uncached memory and let the
- * MPE print diagnostics, avoiding additional CPE libc dependencies on an
- * already failing path. Standard CPE execution keeps its stdio/exit fallback.
+ * Cross dispatch and native MPI alignment report failures to the MPE.
+ * Kernels without a polling owner keep the CPE stdio/exit fallback.
  */
 enum {
     SWBWA_CPE_ERR_NONE = 0,
@@ -319,16 +331,19 @@ enum {
     SWBWA_CPE_ERR_ASSERT,
     SWBWA_CPE_ERR_FETCH_SEQ,
     SWBWA_CPE_ERR_LDM_EXHAUSTED,
-    SWBWA_CPE_ERR_LDM_ALLOC_STATE
+    SWBWA_CPE_ERR_LDM_ALLOC_STATE,
+    SWBWA_CPE_ERR_REF_INTERVAL
 };
 
-/* code, cpe id, then three call-site specific values. */
+/* code, CPE id, three values, and optional failure-specific context. */
 #define SWBWA_CPE_ERROR_WORDS 8 /* One cache-line-sized slot per CPE. */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 void swbwa_cpe_fail(int code, long a, long b, long c) __attribute__((noreturn));
+void swbwa_cpe_fail_interval(long beg, long mid, long end, long l_pac,
+                             unsigned long caller) __attribute__((noreturn));
 long cpe_pool_high_water(void);
 
 /* Accounted wrappers around the SDK LDM allocator, so a leak or a failed

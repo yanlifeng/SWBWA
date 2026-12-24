@@ -64,9 +64,7 @@
 #include "swbwa_host_prep.h"
 #include "swbwa_host_workers.h"
 
-#if SWBWA_ENABLE_HOST_MALLOC_WRAPPER
-#  include "malloc_wrap.h"
-#endif
+#include "malloc_wrap.h"
 
 #include <athread.h>
 
@@ -1434,13 +1432,23 @@ static void swbwa_cpe_check_error(void)
     if (slot == NULL) return;
     asm volatile("memb\n\t" ::: "memory");
     code = slot[0];
+    if (code == SWBWA_CPE_ERR_REF_INTERVAL) {
+        const worker_t *w = swbwa_shared_params->worker_data;
+        err_fatal("swbwa_cpe",
+                  "rank=%d CPE=%ld bns_fetch_seq invalid interval: beg=%ld mid=%ld end=%ld "
+                  "n_processed=%lld items=%ld task_first=%ld l_pac_mpe=%lld l_pac_cpe=%ld caller=0x%lx",
+                  swbwa_mpi_rank(), slot[1], slot[2], slot[3], slot[4],
+                  (long long)w->n_processed, swbwa_shared_params->work_item_count,
+                  slot[5], (long long)w->bns->l_pac, slot[6], (unsigned long)slot[7]);
+    }
     if (code == SWBWA_CPE_ERR_ASSERT) {
         file = swbwa_cpe_string(slot[3]);
         expr = swbwa_cpe_string(slot[4]);
         err_fatal("swbwa_cpe",
-                  "CPE %ld assertion failed: %s:%ld: \"%s\"",
-                  slot[1], file != NULL ? file : "<unknown>",
-                  slot[2], expr != NULL ? expr : "<unknown>");
+                  "rank=%d CPE %ld assertion failed: %s:%ld: \"%s\" (file=0x%lx expr=0x%lx)",
+                  swbwa_mpi_rank(), slot[1], file != NULL ? file : "<unknown>",
+                  slot[2], expr != NULL ? expr : "<unknown>",
+                  (unsigned long)slot[3], (unsigned long)slot[4]);
     }
     err_fatal("swbwa_cpe", "CPE %ld failed: %s: code=%ld a=%ld b=%ld c=%ld",
               slot[1], swbwa_cpe_error_text(code), code,
@@ -1624,11 +1632,13 @@ static void swbwa_cpe_run_with_mpi_progress(void *entry,
 #if SWBWA_USE_MPI
     swbwa_cpe_progress_phase_stats_t *stats = NULL;
     int use_progress_thread = swbwa_mpi_progress_thread_active();
+    unsigned polls = 0;
 
     if (swbwa_cpe_progress_debug.enabled)
         stats = &swbwa_cpe_progress_debug.phase[phase];
     swbwa_cpe_completion_flags[0] = 0;
     params->completion_flags = swbwa_cpe_completion_flags;
+    params->error_info = phase == SWBWA_CPE_PROGRESS_ALIGN ? swbwa_cpe_error_info : NULL;
     asm volatile("memb\n\t" ::: "memory");
 
     swbwa_cpe_spawn(entry, params);
@@ -1636,6 +1646,10 @@ static void swbwa_cpe_run_with_mpi_progress(void *entry,
         double probe_start = 0.0;
         double probe_seconds = 0.0;
 
+        /* A failed worker cannot reach the final array barrier. Report it
+         * from the owner instead of waiting indefinitely for completion. */
+        if (params->error_info && (++polls & 15u) == 0)
+            swbwa_cpe_check_error();
         if (use_progress_thread) {
             swbwa_cpe_progress_pause();
             continue;
@@ -2529,7 +2543,7 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
     para->pes = pes0;
     if (bwa_verbose >= 4) fprintf(stderr, "slave pre done\n");
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
-    swbwa_host_malloc_stats_cpe(para->system_live, para->system_peak,
+    swbwa_host_malloc_stats_cpe(para->heap_live, para->heap_peak,
                                 NULL, SWBWA_CPE_COUNT);
 #endif
     t_work1_3 += GetTime() - tt0;
@@ -2606,7 +2620,7 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
 #endif
     t_work1_5 += GetTime() - tt0;
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
-    swbwa_host_malloc_stats_cpe(para->system_live, para->system_peak,
+    swbwa_host_malloc_stats_cpe(para->heap_live, para->heap_peak,
                                 para->pool_high_water, SWBWA_CPE_COUNT);
 #endif
 
@@ -2642,8 +2656,8 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
                 "[CPE pool] batch=%lu peak=%ld bytes (%.1f%% of %lld) cpe=%d"
                 " | LDM still_held=%ld (cpe=%d) peak=%ld refusals=%ld\n",
                 batch_number, peak,
-                100.0 * (double)peak / (double)SWBWA_CPE_POOL_BYTES_PER_CPE,
-                (long long)SWBWA_CPE_POOL_BYTES_PER_CPE, peak_cpe,
+                100.0 * (double)peak / swbwa_host_pool_stride(),
+                (long long)swbwa_host_pool_stride(), peak_cpe,
                 ldm_left, ldm_cpe, ldm_peak, ldm_refusals);
 #if SWBWA_CPE_LDM_ALLOC
         {

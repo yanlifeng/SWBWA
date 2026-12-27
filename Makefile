@@ -30,7 +30,7 @@ AR  = ar
 #   MPI_INPUT_MODE: static | dynamic
 #   MPI_EXACT_READ_INDEX: 0 | 1 (default 1: pre-scan plain FASTQ for exact n_processed;
 #                               gzip always counts exact read IDs online)
-#   MPI_TAIL_PERCENT: 0..100 (0 disables dynamic tail refinement entirely)
+#   MPI_TAIL_PERCENT: auto (rank wave), 0 (off), 1..100 (legacy plain)
 EXEC_MODE           ?= single
 CPE_ALLOCATOR       ?= system
 HOST_MALLOC_WRAPPER ?= 1
@@ -54,7 +54,7 @@ MPI_INPUT_MODE       ?= dynamic
 # Plain FASTQ ordered output requires dynamic scheduling; preserve static usage.
 OUTPUT_MODE          ?= $(if $(filter static,$(MPI_INPUT_MODE)),single_unordered,single_ordered)
 MPI_EXACT_READ_INDEX ?= 1
-MPI_TAIL_PERCENT     ?= 10
+MPI_TAIL_PERCENT     ?= auto
 else
 OUTPUT_MODE          ?= split
 endif
@@ -213,8 +213,13 @@ endif
 ifeq ($(filter $(VALID_BOOLEAN_VALUES),$(MPI_EXACT_READ_INDEX)),)
 $(error MPI_EXACT_READ_INDEX must be 0 or 1)
 endif
+ifeq ($(MPI_TAIL_PERCENT),auto)
+MPI_TAIL_SETTING := -1
+else
 ifeq ($(shell printf '%s\n' "$(MPI_TAIL_PERCENT)" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]*)$$' && test "$(MPI_TAIL_PERCENT)" -le 100 2>/dev/null && echo 1),)
-$(error MPI_TAIL_PERCENT must be a decimal integer in 0..100, without leading zeros)
+$(error MPI_TAIL_PERCENT must be auto or a decimal integer in 0..100, without leading zeros)
+endif
+MPI_TAIL_SETTING := $(MPI_TAIL_PERCENT)
 endif
 ifeq ($(filter $(MPI_INPUT_MODE),$(VALID_MPI_INPUT_MODES)),)
 $(error MPI_INPUT_MODE must be one of: $(VALID_MPI_INPUT_MODES))
@@ -295,7 +300,7 @@ ifeq ($(USE_MPI),1)
 SWBWA_CPPFLAGS += \
 	-DSWBWA_MPI_INPUT_MODE=$(MPI_INPUT_MODE_VALUE_$(MPI_INPUT_MODE)) \
 	-DSWBWA_MPI_EXACT_READ_INDEX=$(MPI_EXACT_READ_INDEX) \
-	-DSWBWA_MPI_DEFAULT_TAIL_PERCENT=$(MPI_TAIL_PERCENT)
+	-DSWBWA_MPI_DEFAULT_TAIL_PERCENT=$(MPI_TAIL_SETTING)
 endif
 
 # Compiler and linker options

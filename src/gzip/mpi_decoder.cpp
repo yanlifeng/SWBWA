@@ -323,6 +323,7 @@ struct swbwa_mpi_decoder {
     size_t input_size = 0;
     uint64_t input_base = 0;
     unsigned gap_repair_limit = 0;
+    unsigned grid_width = 0;
     HistoryMode history_mode = HistoryMode::Serial;
     std::unique_ptr<unsigned char[]> bytes;
     size_t bytes_size = 0;
@@ -374,12 +375,13 @@ struct swbwa_mpi_decoder {
         }
         metrics.initial_batch_jobs = job_count(capacity);
         if (!metrics.initial_batch_jobs) throw std::runtime_error("initial job does not fit memory/decoded budget");
+        grid_width = startup_width(unsigned(ranks), unsigned(metrics.initial_batch_jobs));
         if (const char *setting = std::getenv("SWBWA_GZIP_GAP_REPAIR_LIMIT")) {
             char *end = nullptr;
             errno = 0;
             const long value = std::strtol(setting, &end, 10);
-            if (errno || end == setting || *end || value < 0 || value > 64)
-                throw std::runtime_error("gzip gap repair limit must be 0..64");
+            if (errno || end == setting || *end || value < 0 || value > MAX_REPAIRS)
+                throw std::runtime_error("gzip gap repair limit must be 0..128");
             gap_repair_limit = unsigned(value);
         } else {
             gap_repair_limit = default_gap_repair_limit(unsigned(ranks), unsigned(metrics.initial_batch_jobs));
@@ -392,7 +394,7 @@ struct swbwa_mpi_decoder {
         source.reset(new Source(path, metrics));
         uint32_t header_crc = 0;
         cursor = source->header(0, header_crc);
-        std::array<uint64_t, 14> values{{2, source->size(), cursor, header_crc, source->trailer_word(source->size() - 8),
+        std::array<uint64_t, 14> values{{3, source->size(), cursor, header_crc, source->trailer_word(source->size() - 8),
             config.chunk_bytes, config.lookahead_bytes,
             config.memory_bytes, config.decoded_bytes, config.initial_output_bytes,
             config.jobs_per_rank, config.workers, gap_repair_limit, uint64_t(history_mode)}};
@@ -429,7 +431,7 @@ struct swbwa_mpi_decoder {
 
     struct InputWindow { unsigned count; uint64_t base; size_t bytes; };
     InputWindow input_window() const {
-        unsigned count = job_count(capacity);
+        unsigned count = std::min(grid_width, job_count(capacity));
         if (!count) throw std::runtime_error("anchored DISCOVER exhausted memory/decoded budget");
         const uint64_t remaining = source->size() - cursor / 8;
         const uint64_t strides = remaining / config.chunk_bytes + (remaining % config.chunk_bytes != 0);
@@ -473,10 +475,10 @@ struct swbwa_mpi_decoder {
         }
     }
 
-    void repair_gaps(std::vector<swbwa_codec_job> &jobs, std::vector<Meta> &local_meta,
+    unsigned repair_gaps(std::vector<swbwa_codec_job> &jobs, std::vector<Meta> &local_meta,
                      std::vector<Meta> &all_meta, std::vector<Plan> &plan,
                      Chain &chain, unsigned count, unsigned anchor) {
-        if (!gap_repair_limit) return;
+        if (!gap_repair_limit) return 0;
         AccumulateTime timer(metrics.gap_repair_s);
         unsigned remaining = gap_repair_limit;
         bool blocked = false;
@@ -542,6 +544,7 @@ struct swbwa_mpi_decoder {
             remaining -= n;
             metrics.metadata_local_s += MPI_Wtime() - phase;
         }
+        return gap_repair_limit - remaining;
     }
 
     void clear_payload() {
@@ -664,7 +667,9 @@ struct swbwa_mpi_decoder {
         if (rank == 0) chain = select(all_meta, plan, unsigned(ranks), count, anchor,
                                      cursor, decoded, source->size() * 8, capacity);
         metrics.metadata_local_s += MPI_Wtime() - phase;
-        repair_gaps(jobs, local_meta, all_meta, plan, chain, count, anchor);
+        out.grid_width = count;
+        out.repair_budget = gap_repair_limit;
+        out.repair_attempts = repair_gaps(jobs, local_meta, all_meta, plan, chain, count, anchor);
         phase = MPI_Wtime();
         mpi_check(MPI_Bcast(plan.data(), plan.size() * 3, MPI_UINT64_T, 0, comm));
         metrics.metadata_mpi_s += MPI_Wtime() - phase;
@@ -864,6 +869,12 @@ struct swbwa_mpi_decoder {
         mpi_check(MPI_Barrier(comm));
         metrics.commit_barrier_s += MPI_Wtime() - phase;
         phase = MPI_Wtime();
+        // Decide before prefetch, using the same validated prefix on every
+        // rank. Do not mistake a short member for failed speculation.
+        out.confirmed_bits = commit[6] - cursor;
+        grid_width = commit[4] ? startup_width(unsigned(ranks), job_count(capacity)) :
+            next_width(unsigned(ranks), job_count(capacity), count, out.confirmed_bits,
+                       config.chunk_bytes * 8, out.repair_attempts, gap_repair_limit);
         cursor = commit[0]; decoded = commit[1]; crc = uint32_t(commit[2]); eof = commit[3] != 0;
         member_crc = commit[4] ? 0 : uint32_t(commit[5]);
         if (commit[4]) member_begin = decoded;

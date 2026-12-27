@@ -42,6 +42,8 @@ typedef struct {
     uint64_t global_begin;       /* Global byte interval committed this call. */
     uint32_t stream_crc32;       /* CRC of [0, global_decoded_end). */
     int eof;                    /* Global, trailer-validated EOF. */
+    unsigned grid_width, repair_attempts, repair_budget;
+    uint64_t confirmed_bits;    /* Compressed prefix, excluding member headers/trailers. */
 } swbwa_mpi_decoded_batch;
 
 typedef struct {

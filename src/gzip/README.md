@@ -158,16 +158,21 @@ The I/O pool uses the same allocated MPEs but has its own dispatch lock, so a
 blocked filesystem write does not reserve the compute helpers needed by Reader.
 Per-thread syscall time is a
 worker sum; `[SWBWA gzip sink ...] write_wall_s` is elapsed write time.
-Multi-rank online ordered output (gzip input) paces polling by distance from
+Multi-rank ordered output (plain or gzip input) paces polling by distance from
 the next chunk ID. The immediate successor yields for the first eight polls
 then pauses for 250 us; others pause for 1 ms per outstanding ID, capped at
 32 ms. This limits concurrent requests at rank 0 while its Writer needs MPI.
 With this policy, rank 0's progress thread calls `MPI_Iprobe` up to
-`min(2 * ranks, 128)` times per wakeup to help drain requests after Reader
-leaves its collectives. Other ranks still probe once per wakeup.
+`min(2 * ranks, 128)` times per batch. When more than 128 ranks share the
+prefix window, a single query per Writer can exceed that budget. After the
+local Reader reaches EOF, rank 0 can yield between additional batches,
+sharing the same `SWBWA_ORDERED_EXTRA_PROBES` limit as Writer pressure.
+Only a timed pause refills the budget. Progress continues through output
+close; the Writer backoff is unchanged. Other ranks still probe once per
+wakeup. Verbose logs separate probes during pipeline drain and later cleanup.
 Setting `SWBWA_ORDERED_POLL_US=0..1000` overrides this with the fixed delay
-after eight misses and a single probe per wakeup (0 restores yield-only polling,
-still the default for a known chunk count). Sleeps use absolute monotonic deadlines; actual latency
+after eight misses and a single probe per wakeup (0 restores yield-only polling).
+Sleeps use absolute monotonic deadlines; actual latency
 depends on timer resolution. No CPE/helper mutex is held during the pause.
 `SWBWA_GZIP_PREFIX_AHEAD=1` is an opt-in ordered-gzip-output experiment. After Processor
 compresses a batch, it submits only its ID and compressed length to a bounded
@@ -278,11 +283,11 @@ starts with history markers, not an invented dictionary; the existing ordered
 dictionary propagation and RESOLVE provide the actual bytes. No extra input
 read or symbol-buffer allocation is required. All ranks share one repair budget
 per decoder epoch. By default, the decoder allows one attempt per 384 candidate
-slots in the initial grid (round up, minimum 8, maximum 64). Grid width is
+slots in the initial grid (round up, minimum 8, maximum 128). Grid width is
 the communicator size times the initial jobs per rank after memory limits.
 For example, 64 ranks with 384 jobs each and 384 ranks with 64 jobs each
 both get 64 attempts. Set `SWBWA_GZIP_GAP_REPAIR_LIMIT` to override this
-choice (0..64, 0 disables repairs). All ranks must agree.
+choice (0..128, 0 disables repairs). All ranks must agree.
 Larger budgets can retain more of a wide speculative job grid instead of
 repeating its uncommitted suffix in the next epoch. A round broadcasts the
 confirmed gap and possible later gaps inferred from adjacent job endpoints.
@@ -294,6 +299,16 @@ If a repair needs more output capacity, only the old proven prefix is committed;
 normal next-epoch anchor growth still handles long blocks. CRC/ISIZE checks are
 unchanged. `repair.total_s` is inclusive of backend/MPI time, not an extra phase
 to add to `next_s`; overwritten candidates count as discarded jobs.
+
+When the initial capacity exceeds 24,576 slots, the first epoch limits
+speculation to that many slots rounded up to a whole number of jobs per
+rank. Subsequent epochs provision 25% headroom over the last confirmed
+compressed span, bounded by the startup width and the original capacity.
+The grid does not grow after exhausting the repair budget, and each new
+gzip member restarts at the startup width. The decision uses the collective
+commit before prefetch; it does not change the DEFLATE restart rules.
+In hybrid mode the caller runs batches of up to four exact-offset repair
+jobs locally, without waiting for CPE ownership or the MPE helper pool.
 
 Compressed bulk reads use a persistent, separately synchronized I/O pool.
 `SWBWA_GZIP_INPUT_READERS` selects 1..`SWBWA_HOST_MPE_THREADS` readers (default:
@@ -410,8 +425,8 @@ allocation or MPI failure the adapter aborts the communicator, rather than
 leaving peers blocked in a collective. Normal close is collective after the
 pipeline has drained.
 
-The first decoded R1 records estimate a fixed records-per-chunk target from
-`-K`; decoding initially stages chunk `i` at rank `i % ranks`. Read indices are always exact and
+The first decoded R1 records estimate the main records-per-chunk target from
+`-K`; the staged path assigns chunk `i` to rank `i % ranks`. Read indices are always exact and
 computed online, independent of `MPI_EXACT_READ_INDEX`. The plain FASTQ static/
 dynamic scheduler and tail refinements are bypassed. Supported output modes
 are `split`, `single_unordered`, `single_ordered` and `discard`.
@@ -682,6 +697,15 @@ The refill barrier protects source fetch completion, not
 alignment completion: delivered allocations survive subsequent publications.
 All Get destinations are allocated before issuing requests, and one flush per
 contacted source completes both mates' outstanding Gets before parsing.
+
+With `MPI_TAIL_PERCENT=auto`, direct/local dynamic readers apply the plain
+rank-wave rule to the last unpublished window at validated EOF. For N nominal
+chunks and P > 1 ranks, at most min(P, ceil(N/10)) original chunks are eligible.
+The target becomes ceil(k/2) records. The descriptor planner slices the existing
+newline index at the same record ordinal for both mates. Earlier IDs and the
+decoder's buffers are unchanged. The window can gain up to P tickets, without
+increasing its FASTQ bytes. If no chunk remains, none is split. Set
+`SWBWA_MPI_TAIL_PERCENT=0` for the original geometry.
 
 If either mate's local queue exceeds half its budget, a complete prefix can be
 published early to leave room for decoder overshoot. Source skew means a rank

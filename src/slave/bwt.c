@@ -280,6 +280,19 @@ void bwt_extend_backward_base(const bwt_t *bwt, const bwtintv_t *ik, bwtintv_t o
 	bwtint_t tk[4], tl[4];
 	int i;
 
+	/* A singleton that matches c has no larger-symbol siblings. Its
+	 * forward interval is unchanged, and one LF step gives the reverse
+	 * interval. Keep the general path for misses and the missing '$'. */
+	if (ik->x[2] == 1 && ik->x[1] != bwt->primary) {
+		bwtint_t k = ik->x[1];
+		bwtint_t pos = k - (k > bwt->primary);
+		if (bwt_B0(bwt, pos) == c) {
+			ok[c].x[0] = ik->x[0];
+			ok[c].x[1] = bwt->L2[c] + bwt_occ(bwt, k, c);
+			ok[c].x[2] = 1;
+			return;
+		}
+	}
     for(i = 3; i >= c; i--) {
         bwt_2occ(bwt, ik->x[1] - 1, ik->x[1] - 1 + ik->x[2], i, &tk[i], &tl[i]);
     }

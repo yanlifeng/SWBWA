@@ -40,13 +40,36 @@ struct Chain {
     bool final;
 };
 
+constexpr unsigned MAX_REPAIRS = 128;
+
 // The budget is shared by the whole grid, not replicated per rank. Allow
 // one repair per node's worth of candidates, retaining the small-grid floor.
 inline unsigned default_gap_repair_limit(unsigned ranks, unsigned jobs_per_rank) {
     constexpr unsigned jobs_per_node = 384;
     const uint64_t slots = uint64_t(ranks) * jobs_per_rank;
     const uint64_t nodes = (slots + jobs_per_node - 1) / jobs_per_node;
-    return unsigned(std::max<uint64_t>(8, std::min<uint64_t>(64, nodes)));
+    return unsigned(std::max<uint64_t>(8, std::min<uint64_t>(MAX_REPAIRS, nodes)));
+}
+
+// Limit startup speculation to a 64-node grid. Both mates use the same
+// rule, but can adapt independently to their own confirmed bit frontier.
+inline unsigned startup_width(unsigned ranks, unsigned capacity) {
+    return std::min(capacity, (64U * 384 + ranks - 1) / ranks);
+}
+
+inline unsigned next_width(unsigned ranks, unsigned capacity, unsigned count,
+                           uint64_t confirmed_bits, uint64_t stride_bits,
+                           unsigned repairs, unsigned budget) {
+    const unsigned initial = startup_width(ranks, capacity);
+    if (initial == capacity) return capacity;
+    // Use only collective values. Leave one quarter of the useful span as
+    // headroom, but do not widen a grid which used up its repair budget.
+    const uint64_t row = stride_bits * ranks;
+    const uint64_t useful = std::min<uint64_t>(count, confirmed_bits / row +
+                                              (confirmed_bits % row != 0));
+    unsigned width = unsigned(std::max<uint64_t>(1, useful + (useful + 3) / 4));
+    if (budget && repairs == budget) width = std::min(width, count);
+    return std::max(initial, std::min(width, capacity));
 }
 
 inline size_t repair_slot(const std::vector<Meta> &metas, const std::vector<Plan> &plan,
@@ -64,7 +87,6 @@ inline size_t repair_slot(const std::vector<Meta> &metas, const std::vector<Plan
     return id;
 }
 
-constexpr unsigned MAX_REPAIRS = 64;
 using RepairRequests = std::array<std::array<uint64_t, 2>, MAX_REPAIRS>;
 static_assert(sizeof(RepairRequests) == 2 * MAX_REPAIRS * sizeof(uint64_t),
               "repair requests must be contiguous");

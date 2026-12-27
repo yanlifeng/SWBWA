@@ -80,7 +80,7 @@ FASTQ 格式化始终在 CPE 上执行，没有单独的格式化模式开关。
 | `MPI_INPUT_MODE` | `static`、`dynamic` | MPI 构建时为 `dynamic` |
 | `OUTPUT_MODE` | `split`、`single_unordered`、`single_ordered`、`discard` | MPI dynamic 为 `single_ordered`，MPI static 为 `single_unordered`，非 MPI 为 `split` |
 | `MPI_EXACT_READ_INDEX` | `0`、`1` | `1`（精确全局 read 序号） |
-| `MPI_TAIL_PERCENT` | `0..100` | `10` |
+| `MPI_TAIL_PERCENT` | `auto`、`0..100` | `auto` |
 | `KSW_U8_MODE` | `int32_16`、`float16_16`、`float16_32` | `int32_16` |
 | `KSW_I16_MODE` | `scalar_8`、`int32_8` | `int32_8` |
 | `MATESW_DUAL_FORWARD` | `0`、`1` | `1` |
@@ -169,7 +169,7 @@ MPI Reader 复用解压核生成的 4 KiB 页换行计数，只检查记录和�
 自发送；必要的大块复制使用既有 MPE 辅助线程。Reader 日志单列本地处理、通信、
 READY/EOF 等待及解压等待，不能将这些包含关系重复求和。
 精确 read 序号在线累计，不受 `MPI_EXACT_READ_INDEX` 开关影响；根据第一批解码数据
-和 `-K` 估计固定的每块记录数，不使用普通 FASTQ 的尾块细分。
+和 `-K` 估计常规块的记录数，direct/local 路径能在 EOF 细分尚未发布的尾块。
 `MPI_INPUT_MODE=static` 仍按 rank 轮转分配；`dynamic` 先准备有界的已解压 chunk
 窗口，再通过全局单调 RMA 票号动态领取比对任务。需领取票号的数据打包进普通 MPI 窗口，
 本地领取复制、远程领取通过 RMA 获取正文和分区元数据，不再固定由解压该块的 rank 比对。
@@ -248,9 +248,17 @@ R1，建立精确的记录前缀索引。这会增加启动 I/O。显式设置 `
 MPI gzip 在解压过程中始终在线累计精确 global read ID，不受此开关影响，
 不需要额外全文件扫描。
 
-动态 MPI 输入在 FASTQ 前 90% 使用配置的大块；最后 10% 使用四分之一大小的尾部块，最后两轮 rank 再使用四分之一大小的细尾块。可通过 `SWBWA_MPI_TAIL_PERCENT=0` 关闭尾部细分，或通过 `SWBWA_MPI_FINE_TAIL_WAVES=0` 保留中等尾部而关闭细尾区域。
+动态 MPI 输入默认使用 `MPI_TAIL_PERCENT=auto`。单 rank 一律不拆尾块。设进程数为 P，原始块数为 N，多 rank 将最后 min(P, ceil(N/10)) 个块的目标大小减半。普通 FASTQ 按 R1 字节划分并对齐记录；gzip 的 `SWBWA_GZIP_DYNAMIC_TRANSFER=local` 或 `direct` 按记录数划分，且只拆最后一个窗口内未发布的块。静态调度、旧的 staged gzip、需要按完整批次推断插入片段分布的 PE 路径均保留原有边界。
 
-编译时可用 `MPI_TAIL_PERCENT=0..100` 设置尾部比例默认值，运行环境变量仍可覆盖。
+所有 `single_ordered` 输出共用两个 64 位 RMA 变量：下一个块 ID 和输出偏移。当前块先完成偏移更新，再交出块 ID。等待者按块 ID 距离自适应轮询，rank 0 批量推进 MPI。设置 `SWBWA_ORDERED_POLL_US=0` 可改成仅让出 CPU、单次推进。两种输入都在结束时校验块总数和输出字节数。
+
+自适应模式下，rank 0 的常规探测批量为 `b=min(2P,128)`，P 是总进程数。读入期间，`SWBWA_ORDERED_EXTRA_PROBES` 限制 Writer 短暂等待时两次定时休眠之间的追加探测次数。默认 `auto` 最多追加 `2P-b` 次；非负整数取其与自动预算的较小值。`0` 关闭读入期间的加速探测。
+
+当 P 大于 b 且加速探测开启时，若 rank 0 的 Writer 连续更新前缀等待提示至少 128 ms，进度线程改为每批探测后让出 CPU，不定时休眠。最后一次提示过期（128 ms）后恢复正常节奏。该阶段批次数单列为 `ordered pressure sustained yields`。Reader 结束后，若 P 大于 b，rank 0 仍需替其他 rank 推进有序输出，因此持续让出 CPU 并探测直至进度线程退出。固定轮询、单进程及非目标 rank 不受此策略影响。
+
+`-v 4` 日志中，`ordered extra probe cap` 和 `peak` 是单个休眠间隔内的上限和实际发放峰值，`budget` 和 `calls` 分别是累计发放的额度和完成的追加探测次数。`ordered drain wall` 是本地 Reader 结束到 Pipeline 返回之间的时长，包含重叠的计算和输出，不是纯等待。`ordered cleanup wall` 是之后到进度线程退出的时长。比较不同进程布局时请使用相同设置，单独标注非默认的消融结果。
+
+运行时 `SWBWA_MPI_TAIL_PERCENT=auto` 选择自动策略，`0` 禁用。正整数 1..100 恢复仅供普通 FASTQ 使用的固定百分比旧策略：尾部块大小为常规块的四分之一，最后两轮再缩小四倍；`SWBWA_MPI_FINE_TAIL_WAVES=0` 可关闭第二次细分。
 `OUTPUT_MODE=discard DISCARD_HASH_BYTES=0`（默认）对每次提交的完整 SAM blob 计算指纹；
 正整数 `DISCARD_HASH_BYTES=N` 只计算前 N 字节，**仅用于测量哈希成本，不能做全输出正确性验证**。
 日志包含 `hash_prefix_bytes`，`scripts/check_discard_hash.py` 会拒绝截短哈希。

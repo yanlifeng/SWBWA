@@ -21,6 +21,8 @@ void *wrap_calloc(size_t nmemb, size_t size,
                   const char *file, unsigned int line, const char *func);
 void *wrap_malloc(size_t size,
                   const char *file, unsigned int line, const char *func);
+void *wrap_aligned_malloc(size_t size, size_t alignment,
+                          const char *file, unsigned int line, const char *func);
 void *wrap_realloc(void *ptr, size_t size,
                    const char *file, unsigned int line, const char *func);
 char *wrap_strdup(const char *s,

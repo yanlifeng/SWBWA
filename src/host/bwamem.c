@@ -2149,9 +2149,23 @@ static int swbwa_codec_mpe_fallback;
 static pthread_mutex_t swbwa_codec_stats_mutex = PTHREAD_MUTEX_INITIALIZER;
 #if SWBWA_ENABLE_GZIP_INPUT
 extern int swbwa_codec_mpe_decode(swbwa_codec_batch *batch);
+extern void swbwa_codec_execute_mpe(swbwa_codec_job *job);
+
+/* One straggler here holds up every rank at the repair reduction. These
+ * jobs already know their bit offsets and need no shared dictionary. */
+static int swbwa_codec_inline_repair(swbwa_codec_batch *batch)
+{
+    if (!batch->count || batch->count > 4) return 0;
+    for (unsigned i = 0; i < batch->count; ++i)
+        if (batch->jobs[i].operation != SWBWA_CODEC_DISCOVER ||
+            batch->jobs[i].known_start != 2) return 0;
+    for (unsigned i = 0; i < batch->count; ++i)
+        swbwa_codec_execute_mpe(&batch->jobs[i]);
+    return 1;
+}
 #endif
 static struct {
-    uint64_t calls, direct_calls, mpe_calls;
+    uint64_t calls, direct_calls, mpe_calls, inline_repair_jobs;
     double handoff_s, lock_s, run_s, mpe_s, max_wait_s;
 } swbwa_codec_dispatch_stats[2];
 
@@ -2179,7 +2193,7 @@ typedef struct {
     swbwa_codec_batch *batch;
     double requested_at;
     double run_s, wait_s;
-    int decode, direct;
+    int decode, direct, inline_repair;
 } swbwa_codec_request_t;
 
 static void swbwa_codec_record(const swbwa_codec_request_t *request,
@@ -2191,6 +2205,8 @@ static void swbwa_codec_record(const swbwa_codec_request_t *request,
     ++swbwa_codec_dispatch_stats[index].calls;
     swbwa_codec_dispatch_stats[index].direct_calls += request->direct;
     swbwa_codec_dispatch_stats[index].mpe_calls += mpe;
+    if (request->inline_repair)
+        swbwa_codec_dispatch_stats[index].inline_repair_jobs += request->batch->count;
     swbwa_codec_dispatch_stats[index].handoff_s += handoff;
     swbwa_codec_dispatch_stats[index].lock_s += lock_wait;
     if (mpe) swbwa_codec_dispatch_stats[index].mpe_s += request->run_s;
@@ -2218,14 +2234,12 @@ static void swbwa_codec_prepare_cross(void)
 }
 #endif
 
-static void swbwa_codec_run_exclusive(void *opaque)
+/* Consume the caller's reservation; never release and re-acquire it between
+ * a successful Reader probe and dispatch to the resident CPE team. */
+static void swbwa_codec_run_locked(swbwa_codec_request_t *request, double entered_at)
 {
-    swbwa_codec_request_t *request = opaque;
     swbwa_codec_batch *batch = request->batch;
-    double entered_at = GetTime(), run_start;
-
-    swbwa_cpe_runtime_lock();
-    run_start = GetTime();
+    double run_start = GetTime();
     request->wait_s = run_start - request->requested_at;
     if (batch->count != 0) {
         swbwa_cpe_task_t *params = swbwa_shared_params_locked();
@@ -2248,6 +2262,13 @@ static void swbwa_codec_run_exclusive(void *opaque)
                        run_start - entered_at, 0);
 }
 
+static void swbwa_codec_run_exclusive(void *opaque)
+{
+    double entered_at = GetTime();
+    swbwa_cpe_runtime_lock();
+    swbwa_codec_run_locked(opaque, entered_at);
+}
+
 void swbwa_codec_runtime_launch(void *opaque_batch, double *run_s, double *wait_s)
 {
     swbwa_codec_batch *batch = opaque_batch;
@@ -2265,43 +2286,58 @@ void swbwa_codec_runtime_launch(void *opaque_batch, double *run_s, double *wait_
     request.decode = batch->count &&
         (batch->jobs[0].operation == SWBWA_CODEC_DISCOVER ||
          batch->jobs[0].operation == SWBWA_CODEC_RESOLVE);
-    request.direct = 0;
+    request.direct = request.inline_repair = 0;
     if (pthread_once(&swbwa_codec_dispatch_once, swbwa_codec_dispatch_configure) != 0)
         err_fatal(__func__, "failed to configure CPE codec dispatch");
+#if SWBWA_USE_CROSS_SEGMENT
+    if (request.decode && swbwa_codec_reader_dispatch) {
+        /* The processor must initialize athread before Reader takes the lock. */
+        if (pthread_once(&swbwa_codec_cross_once, swbwa_codec_prepare_cross) != 0)
+            err_fatal(__func__, "failed to initialize CPE codec dispatcher");
+    }
+#endif
 #if SWBWA_ENABLE_GZIP_INPUT
     if (request.decode && swbwa_codec_mpe_fallback) {
-        int error = pthread_mutex_trylock(&swbwa_cpe_runtime_mutex);
-        if (error == 0) {
-            swbwa_cpe_runtime_unlock();
-        } else if (error == EBUSY) {
-            double start = GetTime();
-            /* Independent jobs own their buffers; MPE decoding never touches
-             * the CPE mailbox or live alignment state. Do not queue behind an
-             * occupied helper pool: that case keeps the regular CPE path. */
-            if (swbwa_codec_mpe_decode(batch)) {
-                request.run_s = GetTime() - start;
-                request.wait_s = start - request.requested_at;
-                swbwa_codec_record(&request, request.wait_s, 0, 1);
-                if (run_s != NULL) *run_s = request.run_s;
-                if (wait_s != NULL) *wait_s = request.wait_s;
-                return;
+        double start = GetTime();
+        request.inline_repair = swbwa_codec_inline_repair(batch);
+        int done = request.inline_repair;
+        if (!done) {
+            start = GetTime();
+            int error = pthread_mutex_trylock(&swbwa_cpe_runtime_mutex);
+            if (error == 0) {
+                if (swbwa_codec_reader_dispatch) {
+                    request.direct = 1;
+                    swbwa_codec_run_locked(&request, start);
+                    goto report;
+                }
+                swbwa_cpe_runtime_unlock();
+            } else if (error == EBUSY) {
+                /* Bulk work can borrow free MPE helpers, but must not queue
+                 * behind another user of the helper pool. */
+                start = GetTime();
+                done = swbwa_codec_mpe_decode(batch);
+            } else {
+                err_fatal(__func__, "failed to probe CPE runtime: %s", strerror(error));
             }
-        } else {
-            err_fatal(__func__, "failed to probe CPE runtime: %s", strerror(error));
+        }
+        if (done) {
+            request.run_s = GetTime() - start;
+            request.wait_s = start - request.requested_at;
+            swbwa_codec_record(&request, request.wait_s, 0, 1);
+            goto report;
         }
     }
 #endif
 #if SWBWA_USE_CROSS_SEGMENT
     if (request.decode && swbwa_codec_reader_dispatch) {
-        /* Initial TLS/segment setup still uses native athread on its owner.
-         * Only the initialized, process-wide mailbox may migrate to Reader. */
-        if (pthread_once(&swbwa_codec_cross_once, swbwa_codec_prepare_cross) != 0)
-            err_fatal(__func__, "failed to initialize CPE codec dispatcher");
         request.direct = 1;
         swbwa_codec_run_exclusive(&request);
     } else
 #endif
         swbwa_pipeline_call_on_processor(swbwa_codec_run_exclusive, &request);
+#if SWBWA_ENABLE_GZIP_INPUT
+report:
+#endif
     if (run_s != NULL) *run_s = request.run_s;
     if (wait_s != NULL) *wait_s = request.wait_s;
 }
@@ -2314,12 +2350,13 @@ void swbwa_codec_runtime_report(FILE *stream)
     for (i = 0; i < 2; ++i)
         fprintf(stream, "[CPE codec dispatch rank=%d] phase=%s calls=%" PRIu64
                 " direct_calls=%" PRIu64 " handoff_s=%.6f lock_s=%.6f run_s=%.6f max_wait_s=%.6f"
-                " mpe_calls=%" PRIu64 " mpe_s=%.6f\n",
+                " mpe_calls=%" PRIu64 " mpe_s=%.6f inline_repair_jobs=%" PRIu64 "\n",
                 swbwa_mpi_rank(), i ? "decode" : "encode",
                 swbwa_codec_dispatch_stats[i].calls, swbwa_codec_dispatch_stats[i].direct_calls,
                 swbwa_codec_dispatch_stats[i].handoff_s, swbwa_codec_dispatch_stats[i].lock_s,
                 swbwa_codec_dispatch_stats[i].run_s, swbwa_codec_dispatch_stats[i].max_wait_s,
-                swbwa_codec_dispatch_stats[i].mpe_calls, swbwa_codec_dispatch_stats[i].mpe_s);
+                swbwa_codec_dispatch_stats[i].mpe_calls, swbwa_codec_dispatch_stats[i].mpe_s,
+                swbwa_codec_dispatch_stats[i].inline_repair_jobs);
     if (pthread_mutex_unlock(&swbwa_codec_stats_mutex) != 0)
         err_fatal(__func__, "failed to unlock codec counters");
 }

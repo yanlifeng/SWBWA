@@ -684,6 +684,9 @@ static void *process(void *shared, int step, void *_data)
 			if (result < 0)
 				swbwa_mpi_abort(swbwa_mpi_gzip_error(aux->mpi_gzip_reader));
 			if (result == 0) {
+#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+				swbwa_mpi_progress_reader_done();
+#endif
 				free(ret);
 				t_step1 += GetTime() - t0;
 				return NULL;
@@ -755,6 +758,9 @@ static void *process(void *shared, int step, void *_data)
 		if (next_chunk < 0)
 			swbwa_pipeline_fatal(__func__, "failed to claim FASTQ chunk: %s", strerror(errno));
 		if (next_chunk == 0) {
+#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+			swbwa_mpi_progress_reader_done();
+#endif
 			free(ret);
 			t_step1 += GetTime() - t0;
 			return 0;
@@ -1827,6 +1833,9 @@ int main_mem(int argc, char *argv[])
     else kt_pipeline_queue(3, pipeline_step, &aux, 3);
     /* Stage 3 has flushed; exclude rank-ordered reports and MPI teardown. */
     t_tot += GetTime() - t0;
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    swbwa_mpi_progress_pipeline_done();
+#endif
 #if SWBWA_ENABLE_GZIP_INPUT
 #if SWBWA_USE_MPI
     if (aux.mpi_gzip_reader != NULL) {

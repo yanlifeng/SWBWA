@@ -305,6 +305,12 @@ void swbwa_host_malloc_stats_print(void)
 
 void *wrap_malloc(size_t size, const char *file, unsigned int line, const char *func)
 {
+    return wrap_aligned_malloc(size, 0, file, line, func);
+}
+
+void *wrap_aligned_malloc(size_t size, size_t alignment, const char *file,
+                          unsigned int line, const char *func)
+{
     void *ptr;
 
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
@@ -317,7 +323,8 @@ void *wrap_malloc(size_t size, const char *file, unsigned int line, const char *
     (void)line;
     (void)func;
 #endif
-    ptr = malloc(size);
+    if (!alignment || posix_memalign(&ptr, alignment, size) != 0)
+        ptr = malloc(size);
 #if SWBWA_ENABLE_HOST_MALLOC_STATS
     if (ptr == NULL) record_failure(size);
     remember_address(ptr, size);

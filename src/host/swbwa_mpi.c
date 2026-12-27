@@ -9,6 +9,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,10 @@ static int mpi_size = 1;
 static int mpi_initialized;
 
 #if SWBWA_USE_MPI
+enum progress_phase { PROGRESS_READING, PROGRESS_DRAINING, PROGRESS_CLEANUP };
+/* Four maximum writer backoffs (32 ms each). */
+static const double prefix_hint_seconds = 0.128;
+
 typedef struct {
     pthread_t thread;
     pthread_mutex_t mutex;
@@ -39,6 +44,24 @@ typedef struct {
     double progress_max_seconds;
     double lifetime_seconds;
     int probe_batch;
+    enum progress_phase phase;
+    double reader_done_at;
+    double pipeline_done_at;
+    double cleanup_seconds;
+    uint64_t drain_calls;
+    uint64_t cleanup_calls;
+    uint64_t drain_pauses;
+    uint64_t drain_yields;
+    double pressure_until;
+    uint64_t pressure_yields;
+    uint64_t sustained_yields;
+    uint64_t pressure_cap;
+    uint64_t pressure_probes;
+    uint64_t pressure_calls;
+    uint64_t peak_extra;
+    uint64_t pressure_episodes;
+    double pressure_seconds;
+    double pause_seconds;
     int debug_enabled;
     int stop_requested;
     int failed;
@@ -72,23 +95,59 @@ static void mpi_progress_pause(void)
     }
 }
 
-static int mpi_progress_stop_requested(void)
+static int mpi_progress_stop_requested(enum progress_phase *phase, double *pressure_until)
 {
     int stop_requested;
 
     pthread_mutex_lock(&progress_thread.mutex);
     stop_requested = progress_thread.stop_requested;
+    *phase = progress_thread.phase;
+    *pressure_until = progress_thread.pressure_until;
     pthread_mutex_unlock(&progress_thread.mutex);
     return stop_requested;
 }
 
+#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+static int ordered_pressure_cap(int batch, uint64_t *cap)
+{
+    const char *value = getenv("SWBWA_ORDERED_EXTRA_PROBES");
+    const uint64_t sweep = 2ULL * mpi_size;
+    uint64_t budget = batch > 1 && sweep > (uint64_t)batch ? sweep - batch : 0;
+
+    if (value && strcmp(value, "auto")) {
+        char *end;
+        errno = 0;
+        unsigned long long limit = strtoull(value, &end, 10);
+        if (errno || *value < '0' || *value > '9' || *end || limit > UINT32_MAX) {
+            if (!mpi_rank)
+                fprintf(stderr, "[E::MPI progress] SWBWA_ORDERED_EXTRA_PROBES must be auto or 0..4294967295\n");
+            errno = EINVAL;
+            return -1;
+        }
+        if (limit < budget) budget = limit;
+        if (!mpi_rank)
+            fprintf(stderr, "[MPI progress] ranks=%d batch=%d extra_limit=%llu effective_extra=%" PRIu64 "\n",
+                    mpi_size, batch, limit, budget);
+    }
+    *cap = budget;
+    return 0;
+}
+#endif
+
 static void *mpi_progress_thread_main(void *unused)
 {
     double lifetime_start = mpi_progress_now();
-    int remaining = progress_thread.probe_batch;
+    double pressure_until, pressure_start = 0;
+    const int batch = progress_thread.probe_batch;
+    const int large_cursor = batch > 1 && mpi_size > batch;
+    /* Only a timed pause replenishes the transient boost budget. */
+    const uint64_t extra_budget = progress_thread.pressure_cap;
+    uint64_t credit = extra_budget;
+    int remaining = batch, extra_batch = 0;
+    enum progress_phase phase;
 
     (void)unused;
-    while (!mpi_progress_stop_requested()) {
+    while (!mpi_progress_stop_requested(&phase, &pressure_until)) {
         double start = mpi_progress_now();
         double seconds;
 
@@ -101,6 +160,9 @@ static void *mpi_progress_thread_main(void *unused)
         seconds = mpi_progress_now() - start;
         if (progress_thread.debug_enabled) {
             ++progress_thread.progress_calls;
+            progress_thread.pressure_calls += extra_batch;
+            progress_thread.drain_calls += phase == PROGRESS_DRAINING;
+            progress_thread.cleanup_calls += phase == PROGRESS_CLEANUP;
             progress_thread.progress_seconds += seconds;
             if (seconds > progress_thread.progress_max_seconds)
                 progress_thread.progress_max_seconds = seconds;
@@ -110,11 +172,56 @@ static void *mpi_progress_thread_main(void *unused)
             if (seconds >= 1.000) ++progress_thread.calls_over_1s;
         }
         if (--remaining == 0) {
-            mpi_progress_pause();
-            remaining = progress_thread.probe_batch;
+            int drain_prefix = phase != PROGRESS_READING && large_cursor;
+            int boost = phase == PROGRESS_READING && start < pressure_until;
+            remaining = batch;
+            extra_batch = 0;
+            if (boost && !pressure_start) {
+                pressure_start = start;
+                ++progress_thread.pressure_episodes;
+            } else if (!boost && pressure_start) {
+                progress_thread.pressure_seconds += start - pressure_start;
+                pressure_start = 0;
+            }
+            if (drain_prefix) {
+                /* Reader collectives no longer service the ordered cursor.
+                 * Local pipeline completion does not imply all peers have
+                 * published their chunks. Yield, but keep polling for them. */
+                ++progress_thread.drain_yields;
+                sched_yield();
+            } else if (large_cursor && extra_budget && boost &&
+                       start - pressure_start >= prefix_hint_seconds) {
+                /* A single hint expires before this point. Repeated misses
+                 * can stall the Writer, then the Processor and finally the
+                 * Reader itself. Do not wait for EOF to break that cycle. */
+                ++progress_thread.sustained_yields;
+                sched_yield();
+            } else if (boost && credit) {
+                if (credit < (uint64_t)batch) remaining = (int)credit;
+                credit -= remaining;
+                extra_batch = 1;
+                if (extra_budget - credit > progress_thread.peak_extra)
+                    progress_thread.peak_extra = extra_budget - credit;
+                ++progress_thread.pressure_yields;
+                progress_thread.pressure_probes += remaining;
+                sched_yield();
+            } else {
+                double before = progress_thread.debug_enabled ? mpi_progress_now() : 0;
+                credit = extra_budget;
+                progress_thread.drain_pauses += phase == PROGRESS_DRAINING;
+                mpi_progress_pause();
+                if (progress_thread.debug_enabled)
+                    progress_thread.pause_seconds += mpi_progress_now() - before;
+            }
         }
     }
-    progress_thread.lifetime_seconds = mpi_progress_now() - lifetime_start;
+    const double stopped_at = mpi_progress_now();
+    if (pressure_start) progress_thread.pressure_seconds += stopped_at - pressure_start;
+    progress_thread.lifetime_seconds = stopped_at - lifetime_start;
+    pthread_mutex_lock(&progress_thread.mutex);
+    if (progress_thread.pipeline_done_at && stopped_at > progress_thread.pipeline_done_at)
+        progress_thread.cleanup_seconds = stopped_at - progress_thread.pipeline_done_at;
+    pthread_mutex_unlock(&progress_thread.mutex);
     return NULL;
 }
 
@@ -131,6 +238,21 @@ static void mpi_progress_thread_report_body(void)
             "  MPI rank: %06d / %06d\n"
             "  lifetime                                      %10.6f s\n"
             "  MPI_Iprobe batch                              %10d\n"
+            "  ordered drain yields                          %10" PRIu64 "\n"
+            "  ordered drain calls                           %10" PRIu64 "\n"
+            "  ordered drain pauses                          %10" PRIu64 "\n"
+            "  ordered drain wall                            %10.6f s\n"
+            "  ordered cleanup calls                         %10" PRIu64 "\n"
+            "  ordered cleanup wall                          %10.6f s\n"
+            "  ordered pressure episodes                     %10" PRIu64 "\n"
+            "  ordered pressure yields                       %10" PRIu64 "\n"
+            "  ordered pressure sustained yields             %10" PRIu64 "\n"
+            "  ordered extra probe cap                       %10" PRIu64 "\n"
+            "  ordered extra probe peak                      %10" PRIu64 "\n"
+            "  ordered extra probe budget                    %10" PRIu64 "\n"
+            "  ordered extra probe calls                     %10" PRIu64 "\n"
+            "  ordered pressure window                       %10.6f s\n"
+            "  MPI progress timed pauses                     %10.6f s\n"
             "  MPI_Iprobe calls                              %10" PRIu64 "\n"
             "  MPI_Iprobe total                              %10.6f s\n"
             "  MPI_Iprobe average                            %10.3f us\n"
@@ -144,6 +266,22 @@ static void mpi_progress_thread_report_body(void)
             mpi_rank, mpi_size,
             progress_thread.lifetime_seconds,
             progress_thread.probe_batch,
+            progress_thread.drain_yields,
+            progress_thread.drain_calls,
+            progress_thread.drain_pauses,
+            progress_thread.reader_done_at && progress_thread.pipeline_done_at ?
+                progress_thread.pipeline_done_at - progress_thread.reader_done_at : 0.0,
+            progress_thread.cleanup_calls,
+            progress_thread.cleanup_seconds,
+            progress_thread.pressure_episodes,
+            progress_thread.pressure_yields,
+            progress_thread.sustained_yields,
+            progress_thread.pressure_cap,
+            progress_thread.peak_extra,
+            progress_thread.pressure_probes,
+            progress_thread.pressure_calls,
+            progress_thread.pressure_seconds,
+            progress_thread.pause_seconds,
             progress_thread.progress_calls,
             progress_thread.progress_seconds,
             average_us,
@@ -228,18 +366,13 @@ typedef struct {
 
 #if SWBWA_USE_MPI && \
     SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC
+#include "swbwa_tail.h"
 static swbwa_fastq_scheduler_t chunk_scheduler;
 
 /* The tail defaults stay overridable at compile time so builds can disable
  * tail refinement without depending on the runtime environment. */
-#ifndef SWBWA_MPI_DEFAULT_TAIL_PERCENT
-#define SWBWA_MPI_DEFAULT_TAIL_PERCENT 10
-#endif
 #ifndef SWBWA_MPI_DEFAULT_FINE_TAIL_WAVES
 #define SWBWA_MPI_DEFAULT_FINE_TAIL_WAVES 2
-#endif
-#if SWBWA_MPI_DEFAULT_TAIL_PERCENT < 0 || SWBWA_MPI_DEFAULT_TAIL_PERCENT > 100
-#error "SWBWA_MPI_DEFAULT_TAIL_PERCENT must be in 0..100"
 #endif
 #if SWBWA_MPI_DEFAULT_FINE_TAIL_WAVES < 0
 #error "SWBWA_MPI_DEFAULT_FINE_TAIL_WAVES must be non-negative"
@@ -739,8 +872,30 @@ int swbwa_mpi_progress_thread_start(int debug_enabled)
     progress_thread.progress_max_seconds = 0.0;
     progress_thread.lifetime_seconds = 0.0;
     progress_thread.probe_batch = 1;
+    progress_thread.phase = PROGRESS_READING;
+    progress_thread.reader_done_at = 0;
+    progress_thread.pipeline_done_at = 0;
+    progress_thread.cleanup_seconds = 0;
+    progress_thread.drain_calls = 0;
+    progress_thread.cleanup_calls = 0;
+    progress_thread.drain_pauses = 0;
+    progress_thread.drain_yields = 0;
+    progress_thread.pressure_until = 0;
+    progress_thread.pressure_yields = 0;
+    progress_thread.sustained_yields = 0;
+    progress_thread.pressure_cap = 0;
+    progress_thread.pressure_probes = 0;
+    progress_thread.pressure_calls = 0;
+    progress_thread.peak_extra = 0;
+    progress_thread.pressure_episodes = 0;
+    progress_thread.pressure_seconds = 0;
+    progress_thread.pause_seconds = 0;
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
     progress_thread.probe_batch = swbwa_output_ordered_progress_batch();
+    if (ordered_pressure_cap(progress_thread.probe_batch, &progress_thread.pressure_cap) != 0) {
+        pthread_mutex_unlock(&progress_thread.mutex);
+        return -1;
+    }
 #endif
     progress_thread.debug_enabled = debug_enabled != 0;
     progress_thread.stop_requested = 0;
@@ -761,6 +916,42 @@ int swbwa_mpi_progress_thread_start(int debug_enabled)
     (void)debug_enabled;
 #endif
     return 0;
+}
+
+void swbwa_mpi_progress_prefix_pressure(void)
+{
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    /* Renew the local signal without refilling the transient budget. */
+    pthread_mutex_lock(&progress_thread.mutex);
+    if (progress_thread.started && progress_thread.probe_batch > 1 &&
+        progress_thread.phase == PROGRESS_READING)
+        progress_thread.pressure_until = mpi_progress_now() + prefix_hint_seconds;
+    pthread_mutex_unlock(&progress_thread.mutex);
+#endif
+}
+
+void swbwa_mpi_progress_reader_done(void)
+{
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    pthread_mutex_lock(&progress_thread.mutex);
+    if (progress_thread.started && progress_thread.phase == PROGRESS_READING) {
+        progress_thread.reader_done_at = mpi_progress_now();
+        progress_thread.phase = PROGRESS_DRAINING;
+    }
+    pthread_mutex_unlock(&progress_thread.mutex);
+#endif
+}
+
+void swbwa_mpi_progress_pipeline_done(void)
+{
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    pthread_mutex_lock(&progress_thread.mutex);
+    if (progress_thread.started && progress_thread.phase != PROGRESS_CLEANUP) {
+        progress_thread.pipeline_done_at = mpi_progress_now();
+        progress_thread.phase = PROGRESS_CLEANUP;
+    }
+    pthread_mutex_unlock(&progress_thread.mutex);
+#endif
 }
 
 int swbwa_mpi_progress_thread_active(void)
@@ -1007,29 +1198,6 @@ static int64_t chunk_nominal_offset(int64_t index)
            fine_index * chunk_scheduler.fine_chunk_bytes;
 }
 
-static int parse_scheduler_tail_percent(void)
-{
-    const char *value = getenv("SWBWA_MPI_TAIL_PERCENT");
-    char *end = NULL;
-    long percent;
-
-    if (value == NULL || *value == '\0')
-        return SWBWA_MPI_DEFAULT_TAIL_PERCENT;
-
-    errno = 0;
-    percent = strtol(value, &end, 10);
-    if (errno == ERANGE || end == value || *end != '\0' ||
-        percent < 0 || percent > 100) {
-        if (mpi_rank == 0)
-            fprintf(stderr,
-                    "[E::MPI input] invalid SWBWA_MPI_TAIL_PERCENT='%s'\n",
-                    value);
-        errno = EINVAL;
-        return -1;
-    }
-    return (int)percent;
-}
-
 static int parse_scheduler_fine_tail_waves(void)
 {
     const char *value = getenv("SWBWA_MPI_FINE_TAIL_WAVES");
@@ -1199,9 +1367,11 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
     local_status = swbwa_fastq_chunk_bytes(
         read1_path, read2_path, bytes_per_cg, &chunk_scheduler.file_size,
         &chunk_scheduler.chunk_bytes) != 0;
-    requested_tail_percent = parse_scheduler_tail_percent();
+    requested_tail_percent = swbwa_tail_setting();
     requested_fine_tail_waves = parse_scheduler_fine_tail_waves();
-    if (requested_tail_percent < 0 || requested_fine_tail_waves < 0)
+    if (requested_tail_percent < SWBWA_TAIL_AUTO && mpi_rank == 0)
+        fprintf(stderr, "[E::MPI input] invalid SWBWA_MPI_TAIL_PERCENT\n");
+    if (requested_tail_percent < SWBWA_TAIL_AUTO || requested_fine_tail_waves < 0)
         local_status = 1;
 
     {
@@ -1244,10 +1414,25 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
         if (chunk_scheduler.chunk_count < 0) goto fail;
         local_status = 0;
     } else if (chunk_scheduler.file_size != 0) {
-        chunk_scheduler.tail_percent = requested_tail_percent;
-        chunk_scheduler.fine_tail_waves = requested_fine_tail_waves;
+        chunk_scheduler.tail_percent = mpi_size > 1 ? requested_tail_percent : 0;
+        chunk_scheduler.fine_tail_waves = chunk_scheduler.tail_percent > 0 ? requested_fine_tail_waves : 0;
 
-        if (chunk_scheduler.tail_percent == 0) {
+        if (chunk_scheduler.tail_percent == SWBWA_TAIL_AUTO) {
+            swbwa_tail_plan_t plan = swbwa_rank_tail(chunk_scheduler.file_size,
+                                                     chunk_scheduler.chunk_bytes, mpi_size, 0);
+            chunk_scheduler.body_chunk_count = plan.body;
+            chunk_scheduler.medium_chunk_count = plan.count - plan.body;
+            chunk_scheduler.chunk_count = plan.count;
+            chunk_scheduler.tail_start = plan.body == plan.count ? chunk_scheduler.file_size :
+                (int64_t)plan.body * chunk_scheduler.chunk_bytes;
+            chunk_scheduler.tail_bytes = chunk_scheduler.file_size - chunk_scheduler.tail_start;
+            chunk_scheduler.micro_chunk_bytes = plan.count > plan.body ? plan.width : 0;
+            chunk_scheduler.fine_start = chunk_scheduler.file_size;
+            if (!mpi_rank)
+                fprintf(stderr, "[MPI rank tail] ranks=%d body=%lld pieces=%lld width=%lld\n",
+                        mpi_size, (long long)plan.body, (long long)(plan.count - plan.body),
+                        (long long)chunk_scheduler.micro_chunk_bytes);
+        } else if (chunk_scheduler.tail_percent == 0) {
             chunk_scheduler.body_chunk_count =
                 chunk_scheduler.file_size / chunk_scheduler.chunk_bytes +
                 (chunk_scheduler.file_size % chunk_scheduler.chunk_bytes != 0);

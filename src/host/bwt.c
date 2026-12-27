@@ -476,7 +476,14 @@ bwt_t *bwt_restore_bwt(const char *fn)
 	err_fseek(fp, 0, SEEK_END);
 	bwt->bwt_size = (err_ftell(fp) - sizeof(bwtint_t) * 5) >> 2;
 	size_t bwt_bytes = bwt->bwt_size * sizeof(*bwt->bwt);
-	bwt->bwt = (uint32_t*)calloc(bwt->bwt_size, 4);
+	/* Each Occ line holds four 64-bit counters and 128 packed bases. Keep
+	 * them on one 64-byte boundary; fread_fix fills the whole allocation. */
+#if SWBWA_ENABLE_HOST_MALLOC_WRAPPER
+	bwt->bwt = wrap_aligned_malloc(bwt_bytes, 64, __FILE__, __LINE__, __func__);
+#else
+	void *aligned;
+	bwt->bwt = posix_memalign(&aligned, 64, bwt_bytes) == 0 ? aligned : malloc(bwt_bytes);
+#endif
 	if (bwt->bwt == NULL) {
 		err_fatal(__func__, "failed to allocate BWT data: bytes=%lld", (long long)bwt_bytes);
 	}

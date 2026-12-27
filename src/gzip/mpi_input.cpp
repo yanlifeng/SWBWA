@@ -5,6 +5,7 @@
 #include "line_index.h"
 #include "swbwa_host_workers.h"
 #include "swbwa_pipeline.h"
+#include "swbwa_tail.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -227,6 +228,13 @@ struct swbwa_mpi_gzip_reader {
     bool dynamic = SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC;
     int transfer_mode = 0;
     uint64_t source_next = 0, source_cycle_end = 0;
+    bool auto_tail = false;
+    swbwa_tail_plan_t tail = {UINT64_MAX, 0, 0};
+
+    uint64_t source_record(uint64_t id) const {
+        if (id <= tail.body) return multiply(id, k);
+        return add(multiply(tail.body, k), multiply(id - tail.body, tail.width));
+    }
     int64_t source_first = -1;
     std::vector<SourceChunk> source_chunks;
     uint64_t source_metadata_bytes = 0, source_local_bytes = 0, source_remote_bytes = 0;
@@ -449,6 +457,11 @@ void swbwa_mpi_gzip_reader::advance(int mate)
     s.bytes = offset; s.lfs = lf; s.records = lf / 4; s.after_lf = after;
     s.carry_owner = previous; s.carry_size = carry_size; s.eof = batch.eof != 0; ++s.epochs;
     s.boundary_records += !local.crossing.empty();
+    if (debug && !rank)
+        std::fprintf(stderr, "[MPI gzip frontier] mate=%d epoch=%llu jobs_per_rank=%u "
+                     "repairs=%u/%u confirmed_bits=%llu records=%llu decode_s=%.6f\n",
+                     mate + 1, U64(batch.epoch), batch.grid_width, batch.repair_attempts,
+                     batch.repair_budget, U64(batch.confirmed_bits), U64(s.records), t1 - t0);
     if (s.eof && (s.carry_size || s.lfs % 4))
         throw std::runtime_error("truncated FASTQ: four LF-terminated lines required at EOF");
     if (!k && mate == 0 && (s.records || s.eof)) {
@@ -951,12 +964,22 @@ bool swbwa_mpi_gzip_reader::refill_source()
         const int mate = mates == 2 && (a.eof || (!b.eof && b.records < a.records)) ? 1 : 0;
         advance(mate);
     }
-    const uint64_t end_id = eof ? std::min(limit, available / k + (available % k != 0)) : limit;
+    const uint64_t nominal_end = eof ? std::min(limit, available / k + (available % k != 0)) : limit;
+    uint64_t end_id = nominal_end;
+    if (eof && multiply(nominal_end, k) >= available) {
+        decoded_done = true;
+        if (auto_tail) {
+            tail = swbwa_rank_tail(available, k, ranks, ready_begin);
+            end_id = tail.count;
+            if (!rank)
+                std::fprintf(stderr, "[MPI rank tail] ranks=%d body=%llu pieces=%llu width=%llu published=%llu\n",
+                             ranks, U64(tail.body), U64(end_id - tail.body), U64(tail.width), U64(ready_begin));
+        }
+    }
     if (end_id < ready_begin) throw std::logic_error("MPI gzip source ordinal regression");
     ready_count = end_id - ready_begin;
     if (available > uint64_t(INT64_MAX / mates) || end_id > uint64_t(INT64_MAX))
         throw std::overflow_error("MPI gzip source n_processed range exceeded");
-    if (eof && multiply(end_id, k) >= available) decoded_done = true;
     if (!ready_count) {
         for (int m = 0; m < mates; ++m)
             if (!streams[m].chunks.empty() || streams[m].carry_size)
@@ -970,12 +993,36 @@ bool swbwa_mpi_gzip_reader::refill_source()
     // is sent to an intermediate chunk owner. Newline spans travel only to
     // the consumer, not in the replicated scheduling directory.
     std::vector<U64> own;
+    std::vector<SwbwaLineIndex> slices;
     uint64_t bytes = 0;
     for (int m = 0; m < mates; ++m) {
         for (auto it = streams[m].chunks.lower_bound(ready_begin);
-             it != streams[m].chunks.end() && it->first < end_id; ++it) {
+             it != streams[m].chunks.end() && it->first < nominal_end; ++it) {
             for (const auto &entry : it->second.pieces) {
                 const Piece &p = entry.second;
+                if (it->first >= tail.body) {
+                    // Keep decoder storage in place. Split only the directory
+                    // and its newline spans, then pack each byte exactly once.
+                    const auto *data = reinterpret_cast<const unsigned char *>(p.buffer.data);
+                    const uint64_t base = multiply(tail.body, k);
+                    const uint64_t last = add(entry.first, p.records);
+                    size_t offset = 0;
+                    for (uint64_t first = entry.first; first < last;) {
+                        const uint64_t id = tail.body + (first - base) / tail.width;
+                        const uint64_t end = std::min(last, source_record(id + 1));
+                        const size_t next = end == last ? p.buffer.size :
+                            p.lines.end_of_line(data, size_t(end - entry.first) * 4);
+                        slices.emplace_back();
+                        slices.back().append_slice(p.lines, data + offset, offset, next - offset);
+                        const size_t spans = slices.back().spans();
+                        own.insert(own.end(), {U64(id), U64(m), U64(first), U64(end - first),
+                                   U64(next - offset), U64(spans), U64(bytes)});
+                        bytes = add(bytes, add(next - offset, multiply(spans, 16)));
+                        first = end;
+                        offset = next;
+                    }
+                    continue;
+                }
                 own.insert(own.end(), {U64(it->first), U64(m), U64(entry.first), U64(p.records),
                            U64(p.buffer.size), U64(p.lines.spans()), U64(bytes)});
                 bytes = add(bytes, add(p.buffer.size, multiply(p.lines.spans(), 16)));
@@ -987,27 +1034,32 @@ bool swbwa_mpi_gzip_reader::refill_source()
     resize_window(bytes);
     ready_peak_bytes = std::max(ready_peak_bytes, bytes);
     const double pack_begin = MPI_Wtime();
-    size_t descriptor = 0;
+    size_t descriptor = 0, slice = 0;
     for (int m = 0; m < mates; ++m) {
         Stream &s = streams[m];
         auto it = s.chunks.lower_bound(ready_begin);
-        while (it != s.chunks.end() && it->first < end_id) {
+        while (it != s.chunks.end() && it->first < nominal_end) {
             for (const auto &entry : it->second.pieces) {
                 const Piece &p = entry.second;
-                unsigned char *target = reinterpret_cast<unsigned char *>(ready_payload.data) + own[descriptor + 6];
-                copy_bytes(reinterpret_cast<char *>(target),
-                           reinterpret_cast<const unsigned char *>(p.buffer.data), p.buffer.size);
-                target += p.buffer.size;
-                for (size_t i = 0; i < p.lines.spans(); ++i) {
-                    put(target, p.lines.span_bytes(i)); put(target, p.lines.span_lines(i));
+                for (size_t offset = 0; offset < p.buffer.size;) {
+                    const auto &lines = it->first < tail.body ? p.lines : slices.at(slice++);
+                    unsigned char *target = reinterpret_cast<unsigned char *>(ready_payload.data) + own.at(descriptor + 6);
+                    copy_bytes(reinterpret_cast<char *>(target),
+                               reinterpret_cast<const unsigned char *>(p.buffer.data) + offset, lines.bytes());
+                    target += lines.bytes();
+                    for (size_t i = 0; i < lines.spans(); ++i) {
+                        put(target, lines.span_bytes(i)); put(target, lines.span_lines(i));
+                    }
+                    offset += lines.bytes();
+                    descriptor += 7;
                 }
-                descriptor += 7;
             }
             s.queued -= it->second.charge;
             it = s.chunks.erase(it);
         }
     }
-    if (descriptor != own.size()) throw std::logic_error("MPI gzip source pack mismatch");
+    if (descriptor != own.size() || slice != slices.size())
+        throw std::logic_error("MPI gzip source pack mismatch");
     pack_s += MPI_Wtime() - pack_begin;
     check(MPI_Win_sync(data_window));
     const double metadata_begin = MPI_Wtime();
@@ -1034,7 +1086,7 @@ bool swbwa_mpi_gzip_reader::refill_source()
         for (int j = 0; j < counts[owner]; j += 7) {
             const U64 *d = all.data() + offsets[owner] + j;
             if (d[0] < ready_begin || d[0] >= end_id || d[1] >= U64(mates) || !d[3] ||
-                d[2] / k != d[0] || d[3] > k - d[2] % k || !d[4] || !d[5] ||
+                d[2] < source_record(d[0]) || add(d[2], d[3]) > source_record(d[0] + 1) || !d[4] || !d[5] ||
                 add(d[6], add(d[4], multiply(d[5], 16))) > summaries[size_t(owner) * 2 + 1])
                 throw std::runtime_error("invalid MPI gzip source descriptor");
             SourceChunk &chunk = source_chunks[size_t(d[0] - ready_begin)];
@@ -1044,8 +1096,8 @@ bool swbwa_mpi_gzip_reader::refill_source()
     }
     for (uint64_t i = 0; i < ready_count; ++i) {
         SourceChunk &chunk = source_chunks[size_t(i)];
-        const uint64_t first = multiply(add(ready_begin, i), k);
-        const uint64_t end = add(first, std::min(k, available - first));
+        const uint64_t first = source_record(add(ready_begin, i));
+        const uint64_t end = std::min(source_record(add(ready_begin, i) + 1), available);
         for (int m = 0; m < mates; ++m) {
             auto &pieces = chunk.pieces[m];
             std::sort(pieces.begin(), pieces.end(), [](const SourcePiece &a, const SourcePiece &b) {
@@ -1117,7 +1169,7 @@ void swbwa_mpi_gzip_reader::fetch_source(uint64_t index, swbwa_mpi_gzip_batch &o
 {
     const double begin = MPI_Wtime();
     SourceChunk &chunk = source_chunks.at(size_t(index));
-    const uint64_t id = add(ready_begin, index), first = multiply(id, k);
+    const uint64_t id = add(ready_begin, index), first = source_record(id);
     fq::OwnedChunk buffers[2];
     SwbwaLineIndex lines[2];
     std::vector<std::vector<unsigned char> > metadata[2];
@@ -1487,6 +1539,9 @@ extern "C" swbwa_mpi_gzip_reader *swbwa_mpi_gzip_open(const char *path1, const c
 #endif
         r->mates = path2 ? 2 : 1; r->workers = workers; r->debug = debug; r->target = batch_bytes;
         r->transfer_mode = dynamic_transfer_setting();
+        const int policy = r->direct_source() ? swbwa_tail_setting() : 0;
+        if (policy < SWBWA_TAIL_AUTO) throw std::invalid_argument("invalid SWBWA_MPI_TAIL_PERCENT");
+        r->auto_tail = policy == SWBWA_TAIL_AUTO;
         r->ready_limit = r->dynamic ? ready_chunk_limit() : 0;
         r->decode_drain_enabled = decode_drain_setting();
         r->early_first_enabled = early_first_setting();
@@ -1497,11 +1552,11 @@ extern "C" swbwa_mpi_gzip_reader *swbwa_mpi_gzip_open(const char *path1, const c
         swbwa_mpi_decoder_config_init(&decoder_config, workers);
         // Preserve queue headroom as decoder epochs grow with the CPE count.
         r->queue_limit = std::max(multiply(decoder_config.decoded_bytes, 4), multiply(batch_bytes, 3));
-        std::array<U64, 10> config = {{U64(r->mates), batch_bytes, workers, U64(debug),
+        std::array<U64, 11> config = {{U64(r->mates), batch_bytes, workers, U64(debug),
                                     U64(r->dynamic), r->ready_limit, U64(r->decode_drain_enabled),
-                                    U64(r->early_first_enabled), U64(r->prepare_ahead), U64(r->transfer_mode)}};
-        std::vector<std::array<U64, 10> > all(size_t(r->ranks), std::array<U64, 10>{{}});
-        check(MPI_Allgather(config.data(), 10, MPI_UNSIGNED_LONG_LONG, all.data(), 10, MPI_UNSIGNED_LONG_LONG, r->comm));
+                                    U64(r->early_first_enabled), U64(r->prepare_ahead), U64(r->transfer_mode), U64(r->auto_tail)}};
+        std::vector<decltype(config)> all(r->ranks);
+        check(MPI_Allgather(config.data(), config.size(), MPI_UNSIGNED_LONG_LONG, all.data(), config.size(), MPI_UNSIGNED_LONG_LONG, r->comm));
         for (const auto &c : all) if (c != config) throw std::runtime_error("MPI gzip reader configuration mismatch");
         if (debug) std::fprintf(stderr,
             "[MPI gzip rank=%d config] workers=%u jobs_per_rank=%u decoder_memory_bytes=%zu "
@@ -1568,6 +1623,7 @@ extern "C" int swbwa_mpi_gzip_complete(swbwa_mpi_gzip_reader *r, int64_t id)
 extern "C" int64_t swbwa_mpi_gzip_chunk_count(const swbwa_mpi_gzip_reader *r)
 {
     if (!r || !r->done || !r->k) return -1;
+    if (r->direct_source()) return int64_t(r->source_next);
     const uint64_t records = r->streams[0].records;
     const uint64_t chunks = records / r->k + (records % r->k != 0);
     return chunks <= uint64_t(INT64_MAX) ? int64_t(chunks) : -1;

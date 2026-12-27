@@ -85,7 +85,7 @@ The supported build variables are:
 | `MPI_INPUT_MODE` | `static`, `dynamic` | `dynamic` with MPI |
 | `OUTPUT_MODE` | `split`, `single_unordered`, `single_ordered`, `discard` | MPI dynamic: `single_ordered`; MPI static: `single_unordered`; non-MPI: `split` |
 | `MPI_EXACT_READ_INDEX` | `0`, `1` | `1` (exact global read ordinals) |
-| `MPI_TAIL_PERCENT` | `0..100` | `10` |
+| `MPI_TAIL_PERCENT` | `auto`, `0..100` | `auto` |
 | `KSW_U8_MODE` | `int32_16`, `float16_16`, `float16_32` | `int32_16` |
 | `KSW_I16_MODE` | `scalar_8`, `int32_8` | `int32_8` |
 | `MATESW_DUAL_FORWARD` | `0`, `1` | `1` |
@@ -177,7 +177,7 @@ Ranks cooperatively decode the compressed stream and redistribute complete
 records into ordinal-based chunks. They do not gather the full FASTQ at rank 0
 or build a preliminary index. Exact read indices are accumulated online,
 regardless of `MPI_EXACT_READ_INDEX`. The record count per chunk is estimated
-from the first decoded data and `-K`; plain-FASTQ tail refinement is not used.
+from the first decoded data and `-K`. The direct/local paths can split the last unpublished chunks at EOF.
 `MPI_INPUT_MODE=static` assigns chunks round-robin. `dynamic` stages a bounded
 window of decoded chunks and uses monotonic RMA tickets to distribute alignment
 work independently of the decoding owner. Ticketed ready data is packed into an
@@ -281,7 +281,34 @@ default for SAM comparisons and match the other alignment settings. MPI gzip
 always accumulates exact global read IDs online while decoding, independently
 of this flag, without an extra full-file scan.
 
-Dynamic MPI input uses the configured large chunks for the first 90% of the FASTQ. In the final 10% it uses chunks one quarter that size, and the final two rank waves use chunks one quarter of the medium-tail size. Set `SWBWA_MPI_TAIL_PERCENT=0` to disable tail refinement, or set `SWBWA_MPI_FINE_TAIL_WAVES=0` to keep the 10% medium tail without the final fine region.
+Dynamic MPI input defaults to `MPI_TAIL_PERCENT=auto`. A single rank never
+splits the tail. With P ranks and N nominal chunks, halve the target size for
+the last min(P, ceil(N/10)) chunks. Plain ranges use R1 bytes; gzip
+(`SWBWA_GZIP_DYNAMIC_TRANSFER=local` or `direct`) uses complete records and
+only splits unpublished chunks in the final window. Static, staged gzip and
+exact inferred-PE batches keep their existing boundaries.
+`SWBWA_MPI_TAIL_PERCENT=0` disables refinement at runtime. A positive value
+selects the legacy plain-only percentage policy (quarter chunks, then quarter
+again for the last two waves unless `SWBWA_MPI_FINE_TAIL_WAVES=0`).
+
+All `single_ordered` writers use one two-word RMA cursor (next chunk ID and byte offset). Each owner completes its byte update before handing off the ID. Waiting writers pace polling by ID distance; rank 0 batches MPI progress. `SWBWA_ORDERED_POLL_US=0` selects yield-only polling and single probes. The final chunk count and byte extent are checked for both input formats.
+
+In adaptive mode, rank 0 normally issues `b=min(2P,128)` probes per batch
+for P ranks. During input, `SWBWA_ORDERED_EXTRA_PROBES` limits extra
+probes between timed pauses for short writer stalls. The default (`auto`)
+allows up to `2P-b` extra probes. A nonnegative integer can lower this limit;
+zero disables the input-phase boost. When P exceeds b and boosting is
+enabled, repeated local prefix misses lasting at least one hint window
+(128 ms) switch rank 0 to yielding without timed pauses. The switch
+expires 128 ms after the last hint. After Reader EOF, if P exceeds b,
+rank 0 yields between batches without a timed pause until progress stops:
+other ranks may still need the ordered cursor after rank 0 finishes locally.
+Fixed polling, single-rank runs and non-root ranks are unaffected.
+With `-v 4`, the extra probe cap and peak are per interval; budget and calls
+are cumulative transient grants and actual extra probes. Sustained yields
+count batches outside this budget during input. Drain wall time spans local
+EOF to pipeline return (including overlapping work); cleanup is separate. Use the
+same setting across layouts and label non-default ablations separately.
 
 `OUTPUT_MODE=discard` is a profiling mode: it creates no SAM file. By default it hashes each non-empty SAM blob submitted through the output interface and prints per-rank order-independent sum and XOR fingerprints. Set `SWBWA_DISCARD_HASH=0` only when measuring hash overhead itself.
 

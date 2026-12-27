@@ -131,7 +131,7 @@ typedef struct {
     MPI_Win offset_window;
     uint64_t *offset_base;
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
-    int ordered_online;
+    /* The reader either knows the count at open or supplies it at EOF. */
     int64_t ordered_count, last_chunk;
     uint64_t ordered_empty_chunks, ordered_polls;
     unsigned ordered_poll_us;
@@ -602,6 +602,10 @@ static int ordered_poll_pause(uint64_t polls, uint64_t gap)
         sched_yield();
         return 0;
     }
+    /* A second miss after backing off means our writer is still waiting
+     * for another rank to publish. Use the existing query, not a new RMA. */
+    if (output_state.ordered_adaptive && polls > 1 && swbwa_mpi_is_root())
+        swbwa_mpi_progress_prefix_pressure();
     deadline.tv_nsec += (long)delay * 1000L;
     if (deadline.tv_nsec >= 1000000000L) {
         ++deadline.tv_sec;
@@ -618,66 +622,52 @@ static int ordered_poll_pause(uint64_t polls, uint64_t gap)
 static int reserve_ordered(int64_t id, uint64_t bytes, uint64_t *offset,
                            int record_stats)
 {
-    uint64_t next, polls = 0, backoffs = 0;
+    uint64_t ready, next, polls = 0, backoffs = 0;
     double start = output_debug_now();
     int result;
 
     if (id < 0 || id == INT64_MAX ||
-        (!output_state.ordered_online && id >= output_state.ordered_count) || bytes > INT64_MAX) {
+        (output_state.ordered_count >= 0 && id >= output_state.ordered_count) || bytes > INT64_MAX) {
         errno = EINVAL;
         return -1;
     }
-    if (output_state.ordered_online) {
-        uint64_t ready;
-        /* Exactly one owner publishes each ID. Flush the new byte offset
-         * before its ID, so the next owner cannot observe a stale prefix. */
-        do {
-            double query_start = record_stats && output_state.debug_enabled ? output_debug_now() : 0;
-            result = MPI_Fetch_and_op(NULL, &ready, MPI_UINT64_T, 0, 0,
-                                      MPI_NO_OP, output_state.offset_window);
-            if (result == MPI_SUCCESS) result = MPI_Win_flush(0, output_state.offset_window);
-            if (mpi_check(result, "read online ordered ID") != 0) return -1;
-            if (record_stats && output_state.debug_enabled) {
-                double seconds = output_debug_now() - query_start;
-                if (seconds > output_state.ordered_max_query_seconds)
-                    output_state.ordered_max_query_seconds = seconds;
-            }
-            ++polls;
-            if (ready > (uint64_t)id) { errno = EINVAL; return -1; }
-            if (ready != (uint64_t)id)
-                backoffs += ordered_poll_pause(polls, (uint64_t)id - ready);
-        } while (ready != (uint64_t)id);
-        result = MPI_Fetch_and_op(NULL, offset, MPI_UINT64_T, 0, 1,
+    /* One owner per ID. The two-word cursor is independent of the input
+     * format and lets every waiting writer measure its distance to the head. */
+    do {
+        double query_start = record_stats && output_state.debug_enabled ? output_debug_now() : 0;
+        result = MPI_Fetch_and_op(NULL, &ready, MPI_UINT64_T, 0, 0,
                                   MPI_NO_OP, output_state.offset_window);
         if (result == MPI_SUCCESS) result = MPI_Win_flush(0, output_state.offset_window);
-        if (mpi_check(result, "read online ordered offset") != 0) return -1;
-    } else do {
-        result = MPI_Fetch_and_op(NULL, offset, MPI_UINT64_T, 0, (MPI_Aint)id,
-                                  MPI_NO_OP, output_state.offset_window);
-        if (result == MPI_SUCCESS) result = MPI_Win_flush(0, output_state.offset_window);
-        if (mpi_check(result, "read ordered prefix") != 0) return -1;
+        if (mpi_check(result, "read ordered ID") != 0) return -1;
+        if (record_stats && output_state.debug_enabled) {
+            double seconds = output_debug_now() - query_start;
+            if (seconds > output_state.ordered_max_query_seconds)
+                output_state.ordered_max_query_seconds = seconds;
+        }
         ++polls;
-        if (*offset == UINT64_MAX) backoffs += ordered_poll_pause(polls, 0);
-    } while (*offset == UINT64_MAX);
+        if (ready > (uint64_t)id) { errno = EINVAL; return -1; }
+        if (ready != (uint64_t)id)
+            backoffs += ordered_poll_pause(polls, (uint64_t)id - ready);
+    } while (ready != (uint64_t)id);
+    result = MPI_Fetch_and_op(NULL, offset, MPI_UINT64_T, 0, 1,
+                              MPI_NO_OP, output_state.offset_window);
+    if (result == MPI_SUCCESS) result = MPI_Win_flush(0, output_state.offset_window);
+    if (mpi_check(result, "read ordered offset") != 0) return -1;
     if (*offset > (uint64_t)INT64_MAX - bytes) {
         errno = EOVERFLOW;
         return -1;
     }
     next = *offset + bytes;
-    /* Accumulate/NO_OP provides atomic access to each prefix slot; ordinary
-     * concurrent Put/Get would not provide this atomicity contract. */
-    result = MPI_Accumulate(&next, 1, MPI_UINT64_T, 0,
-                            output_state.ordered_online ? 1 : (MPI_Aint)(id + 1),
-                            1, MPI_UINT64_T, MPI_REPLACE, output_state.offset_window);
+    /* Complete the offset update before handing ownership to the next ID. */
+    result = MPI_Accumulate(&next, 1, MPI_UINT64_T, 0, 1, 1, MPI_UINT64_T,
+                            MPI_REPLACE, output_state.offset_window);
     if (result == MPI_SUCCESS) result = MPI_Win_flush(0, output_state.offset_window);
     if (mpi_check(result, "publish ordered prefix") != 0) return -1;
-    if (output_state.ordered_online) {
-        uint64_t ready = (uint64_t)id + 1;
-        result = MPI_Accumulate(&ready, 1, MPI_UINT64_T, 0, 0, 1, MPI_UINT64_T,
-                                MPI_REPLACE, output_state.offset_window);
-        if (result == MPI_SUCCESS) result = MPI_Win_flush(0, output_state.offset_window);
-        if (mpi_check(result, "publish online ordered ID") != 0) return -1;
-    }
+    ready = (uint64_t)id + 1;
+    result = MPI_Accumulate(&ready, 1, MPI_UINT64_T, 0, 0, 1, MPI_UINT64_T,
+                            MPI_REPLACE, output_state.offset_window);
+    if (result == MPI_SUCCESS) result = MPI_Win_flush(0, output_state.offset_window);
+    if (mpi_check(result, "publish ordered ID") != 0) return -1;
     if (record_stats) {
         double seconds = output_debug_now() - start;
         ++output_state.reservation_calls;
@@ -1036,9 +1026,8 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
             }
         }
         output_state.ordered_poll_us = (unsigned)delay;
-        output_state.ordered_adaptive = online && !value && swbwa_mpi_size() > 1;
+        output_state.ordered_adaptive = !value && swbwa_mpi_size() > 1;
     }
-    output_state.ordered_online = online;
 #else
     (void)online;
 #endif
@@ -1149,14 +1138,12 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
             goto fail;
         }
 #endif
-        if (output_state.ordered_count < 0 ||
-            (uint64_t)output_state.ordered_count >= (uint64_t)PTRDIFF_MAX / sizeof(uint64_t)) {
+        if (output_state.ordered_count < 0) {
             errno = EINVAL;
             goto fail;
         }
     }
-    window_bytes = online ? 2 * sizeof(uint64_t)
-                          : ((size_t)output_state.ordered_count + 1) * sizeof(uint64_t);
+    window_bytes = 2 * sizeof(uint64_t);
 #endif
     if (mpi_check(MPI_Win_allocate(swbwa_mpi_rank() == 0 ? window_bytes : 0,
                                    sizeof(uint64_t), MPI_INFO_NULL, MPI_COMM_WORLD,
@@ -1167,10 +1154,8 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
     if (mpi_check(MPI_Win_lock_all(0, output_state.offset_window),
                   "MPI_Win_lock_all") != 0)
         goto fail_window;
-    if (swbwa_mpi_rank() == 0) {
-        memset(output_state.offset_base, online ? 0 : 0xff, window_bytes);
-        *output_state.offset_base = 0;
-    }
+    if (swbwa_mpi_rank() == 0)
+        memset(output_state.offset_base, 0, window_bytes);
     if (mpi_check(MPI_Win_sync(output_state.offset_window), "MPI_Win_sync") != 0)
         goto fail_locked_window;
     if (mpi_check(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier") != 0)
@@ -1325,8 +1310,7 @@ int swbwa_output_ordered_progress_batch(void)
 
 int swbwa_output_ordered_finish(int64_t chunks)
 {
-    if (!output_state.opened || !output_state.ordered_online || chunks < 0 ||
-        output_state.ordered_count != -1) {
+    if (!output_state.opened || chunks < 0 || output_state.ordered_count != -1) {
         errno = EINVAL;
         return -1;
     }
@@ -2152,9 +2136,8 @@ static void print_output_debug_report_body(void)
                     "    ordered poll backoffs                        %12" PRIu64 "\n",
             output_state.ordered_polls, output_state.ordered_empty_chunks,
             output_state.ordered_backoffs);
-    if (output_state.ordered_online)
-        fprintf(stderr, "    ordered ID query max (s)                     %12.6f\n",
-                output_state.ordered_max_query_seconds);
+    fprintf(stderr, "    ordered ID query max (s)                     %12.6f\n",
+            output_state.ordered_max_query_seconds);
     if (output_state.ordered_adaptive)
         fprintf(stderr, "    ordered poll policy                              adaptive\n");
     else
@@ -2320,7 +2303,7 @@ int swbwa_output_close(void)
             errno = EINVAL;
             status = -1;
         }
-        if (output_state.ordered_online) {
+        {
             uint64_t local_bytes = output_state.reserved_bytes, total_bytes = 0;
             uint64_t ready = 0, bytes = 0;
             int invalid, any_invalid;

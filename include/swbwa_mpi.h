@@ -24,6 +24,10 @@ int swbwa_mpi_is_root(void);
 int swbwa_mpi_barrier(void);
 int swbwa_mpi_progress(void);
 int swbwa_mpi_progress_thread_start(int debug_enabled);
+/* Local hints to the ordered prefix owner's progress thread. No MPI calls. */
+void swbwa_mpi_progress_prefix_pressure(void);
+void swbwa_mpi_progress_reader_done(void);
+void swbwa_mpi_progress_pipeline_done(void);
 int swbwa_mpi_progress_thread_active(void);
 int swbwa_mpi_progress_thread_stop(void);
 void swbwa_mpi_progress_thread_report(void);

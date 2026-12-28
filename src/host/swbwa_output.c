@@ -103,6 +103,7 @@ typedef struct {
     double file_close_seconds;
     int debug_enabled;
     int opened;
+    int finished, finish_status;
     int fd;
     int owns_fd;
     int stream_md5;
@@ -133,6 +134,8 @@ typedef struct {
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
     /* The reader either knows the count at open or supplies it at EOF. */
     int64_t ordered_count, last_chunk;
+    uint64_t final_chunks, final_bytes;
+    double validate_seconds;
     uint64_t ordered_empty_chunks, ordered_polls;
     unsigned ordered_poll_us;
     int ordered_adaptive;
@@ -812,13 +815,18 @@ static int prefix_stop(void)
     prefix_check(pthread_join(prefix_ahead.thread, NULL));
     prefix_ahead.started = 0;
     error = prefix_ahead.error;
+    if (error) { errno = error; return -1; }
+    return 0;
+}
+
+static void prefix_report(void)
+{
+    if (!output_state.gzip_prefix_ahead) return;
     fprintf(stderr, "[SWBWA gzip prefix rank %06d/%06d] ahead=1 submitted=%" PRIu64
             " writer_wait_s=%.6f error=%d idle_probes=%" PRIu64 " idle_probe_s=%.6f\n",
             swbwa_mpi_rank(), swbwa_mpi_size(), prefix_ahead.submitted,
-            prefix_ahead.writer_wait_s, error, prefix_ahead.idle_probes,
+            prefix_ahead.writer_wait_s, prefix_ahead.error, prefix_ahead.idle_probes,
             prefix_ahead.idle_probe_s);
-    if (error) { errno = error; return -1; }
-    return 0;
 }
 #endif
 
@@ -941,7 +949,7 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
     size_t capacity = (size_t)SWBWA_OUTPUT_BUFFER_BYTES;
 #endif
 
-    if (output_state.opened) {
+    if (output_state.opened || output_state.finished) {
         errno = EALREADY;
         return -1;
     }
@@ -2242,12 +2250,13 @@ static void output_debug_report(void)
     swbwa_mpi_print_rank_ordered(print_output_debug_report_body);
 }
 
-int swbwa_output_close(void)
+int swbwa_output_finish(void)
 {
     int status = 0;
     int result;
     double start;
 
+    if (output_state.finished) return output_state.finish_status;
     if (!output_state.opened) return 0;
 #if SWBWA_ENABLE_GZIP_OUTPUT
     if (output_state.gzip && swbwa_gzip_output_pending(output_state.gzip)) {
@@ -2284,11 +2293,6 @@ int swbwa_output_close(void)
         (void)batches;
         (void)empty_gzip;
 #endif
-        swbwa_gzip_output_report(output_state.gzip, stderr, swbwa_mpi_rank(), swbwa_mpi_size());
-        fprintf(stderr, "[SWBWA gzip sink rank %06d/%06d] parallel_write=%d iov_limit=%u write_wall_s=%.6f"
-                " syscall_worker_s=%.6f\n", swbwa_mpi_rank(), swbwa_mpi_size(),
-                output_state.gzip_parallel_write, output_state.gzip_iov_limit, output_state.gzip_write_wall_seconds,
-                output_state.posix_write_seconds + output_state.pwrite_seconds);
     }
 #endif
 
@@ -2297,6 +2301,7 @@ int swbwa_output_close(void)
     {
         uint64_t local = output_state.reservation_calls + output_state.ordered_empty_chunks;
         uint64_t total = 0;
+        start = output_debug_now();
         if (mpi_check(MPI_Allreduce(&local, &total, 1, MPI_UINT64_T, MPI_SUM,
                                     MPI_COMM_WORLD), "validate ordered chunk count") != 0 ||
             total != (uint64_t)output_state.ordered_count) {
@@ -2328,10 +2333,9 @@ int swbwa_output_close(void)
                 errno = EINVAL;
                 status = -1;
             }
-            fprintf(stderr, "[SWBWA ordered stream rank %06d/%06d] chunks=%" PRIu64
-                    " expected_chunks=%" PRId64 " file_bytes=%" PRIu64 " validated=%d\n",
-                    swbwa_mpi_rank(), swbwa_mpi_size(), total,
-                    output_state.ordered_count, bytes, status == 0);
+            output_state.final_chunks = total;
+            output_state.final_bytes = bytes;
+            output_state.validate_seconds = output_debug_now() - start;
         }
     }
 #endif
@@ -2366,14 +2370,8 @@ int swbwa_output_close(void)
     }
 #endif
 
-#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD
-    print_discard_hash();
-#else
-    output_debug_report();
-#endif
-#if SWBWA_OUTPUT_HASH_SINK
-#if SWBWA_USE_MPI
-    /* Ordered reporting has barriers: all ranks must either print or skip. */
+#if SWBWA_OUTPUT_HASH_SINK && SWBWA_USE_MPI
+    /* Keep failure propagation in the measured close, not in reporting. */
     {
         int failed = status != 0, any_failed = 0;
         result = MPI_Allreduce(&failed, &any_failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -2383,12 +2381,48 @@ int swbwa_output_close(void)
         }
     }
 #endif
-    if (!status) swbwa_mpi_print_rank_ordered(print_sink_hash);
-#endif
     if (output_state.stream_md5) {
         if (status == 0) status = swbwa_sam_md5_close(stderr);
         if (status != 0) swbwa_sam_md5_abort();
     }
+    /* No further writes or reservations may use the released file/window. */
+    output_state.opened = 0;
+    output_state.finished = 1;
+    output_state.finish_status = status;
+    return status;
+}
+
+int swbwa_output_close(void)
+{
+    int status = swbwa_output_finish();
+    /* A pending batch or an active sample can still be released and retried. */
+    if (!output_state.finished) return status;
+#if SWBWA_ENABLE_GZIP_OUTPUT
+    if (output_state.gzip) {
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+        prefix_report();
+#endif
+        swbwa_gzip_output_report(output_state.gzip, stderr, swbwa_mpi_rank(), swbwa_mpi_size());
+        fprintf(stderr, "[SWBWA gzip sink rank %06d/%06d] parallel_write=%d iov_limit=%u write_wall_s=%.6f"
+                " syscall_worker_s=%.6f\n", swbwa_mpi_rank(), swbwa_mpi_size(),
+                output_state.gzip_parallel_write, output_state.gzip_iov_limit, output_state.gzip_write_wall_seconds,
+                output_state.posix_write_seconds + output_state.pwrite_seconds);
+    }
+#endif
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    fprintf(stderr, "[SWBWA ordered stream rank %06d/%06d] chunks=%" PRIu64
+            " expected_chunks=%" PRId64 " file_bytes=%" PRIu64 " validated=%d validate_s=%.6f\n",
+            swbwa_mpi_rank(), swbwa_mpi_size(), output_state.final_chunks,
+            output_state.ordered_count, output_state.final_bytes, status == 0, output_state.validate_seconds);
+#endif
+#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD
+    print_discard_hash();
+#else
+    output_debug_report();
+#endif
+#if SWBWA_OUTPUT_HASH_SINK
+    if (!status) swbwa_mpi_print_rank_ordered(print_sink_hash);
+#endif
 #if SWBWA_OUTPUT_RMA_ONLY
     swbwa_mpi_print_rank_ordered(print_output_samples);
     free(output_state.samples);

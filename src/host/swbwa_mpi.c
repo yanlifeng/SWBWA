@@ -1008,10 +1008,35 @@ void swbwa_mpi_progress_thread_report(void)
 #endif
 }
 
+static int private_reports;
+
+int swbwa_mpi_reports_begin(int private_log)
+{
+#if SWBWA_USE_MPI
+    /* All ranks must take the same branch around the printing barriers. */
+    if (MPI_Allreduce(&private_log, &private_reports, 1, MPI_INT, MPI_MIN,
+                      MPI_COMM_WORLD) != MPI_SUCCESS)
+        swbwa_mpi_abort("failed to agree on rank log destinations");
+#else
+    private_reports = private_log;
+#endif
+    return private_reports;
+}
+
+void swbwa_mpi_reports_end(void)
+{
+    private_reports = 0;
+}
+
 void swbwa_mpi_print_rank_ordered(void (*printer)(void))
 {
     if (printer == NULL) return;
 #if SWBWA_USE_MPI
+    if (private_reports) {
+        printer();
+        fflush(stderr);
+        return;
+    }
     {
         int rank;
 
@@ -1654,7 +1679,8 @@ int swbwa_mpi_fastq_scheduler_next(swbwa_fastq_range_t *range)
 {
     double next_start;
 
-    if (!chunk_scheduler.opened || range == NULL) {
+    if (!chunk_scheduler.opened || chunk_scheduler.ticket_window == MPI_WIN_NULL ||
+        range == NULL) {
         errno = EINVAL;
         return -1;
     }
@@ -1977,29 +2003,41 @@ static void scheduler_debug_report(void)
     swbwa_mpi_print_rank_ordered(print_scheduler_debug_report_body);
 }
 
-void swbwa_mpi_fastq_scheduler_close(void)
+void swbwa_mpi_fastq_scheduler_finish(void)
 {
     double start;
 
-    if (!chunk_scheduler.opened) return;
+    if (!chunk_scheduler.opened || chunk_scheduler.ticket_window == MPI_WIN_NULL) return;
 
     start = scheduler_debug_now();
-    MPI_Barrier(MPI_COMM_WORLD);
+    if (MPI_Barrier(MPI_COMM_WORLD) != MPI_SUCCESS)
+        swbwa_mpi_abort("failed to drain FASTQ scheduler");
     if (chunk_scheduler.debug_enabled)
         chunk_scheduler.close_barrier_seconds +=
             scheduler_debug_now() - start;
 
     start = scheduler_debug_now();
-    MPI_Win_free(&chunk_scheduler.ticket_window);
+    if (MPI_Win_free(&chunk_scheduler.ticket_window) != MPI_SUCCESS)
+        swbwa_mpi_abort("failed to release FASTQ ticket window");
     if (chunk_scheduler.debug_enabled)
         chunk_scheduler.close_win_free_seconds +=
             scheduler_debug_now() - start;
 
-    scheduler_debug_report();
-    if (chunk_scheduler.boundary_file != NULL)
+    if (chunk_scheduler.boundary_file != NULL) {
         fclose(chunk_scheduler.boundary_file);
+        chunk_scheduler.boundary_file = NULL;
+    }
     free(chunk_scheduler.chunk_boundaries);
+    chunk_scheduler.chunk_boundaries = NULL;
     free(chunk_scheduler.record_offsets);
+    chunk_scheduler.record_offsets = NULL;
+}
+
+void swbwa_mpi_fastq_scheduler_close(void)
+{
+    if (!chunk_scheduler.opened) return;
+    swbwa_mpi_fastq_scheduler_finish();
+    scheduler_debug_report();
     free(chunk_scheduler.claimed_chunk_ids);
     free(chunk_scheduler.chunk_debug);
     memset(&chunk_scheduler, 0, sizeof(chunk_scheduler));

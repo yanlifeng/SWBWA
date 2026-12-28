@@ -1832,19 +1832,30 @@ int main_mem(int argc, char *argv[])
     if (no_mt_io) kt_pipeline_single(1, pipeline_step, &aux, 3);
     else kt_pipeline_queue(3, pipeline_step, &aux, 3);
     /* Stage 3 has flushed; exclude rank-ordered reports and MPI teardown. */
-    t_tot += GetTime() - t0;
+    const double pipeline_end = GetTime();
+    t_tot += pipeline_end - t0;
 #if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
     swbwa_mpi_progress_pipeline_done();
 #endif
 #if SWBWA_ENABLE_GZIP_INPUT
 #if SWBWA_USE_MPI
+    char *reader_report = NULL;
+    size_t reader_report_size = 0;
+    double snapshot_s = 0;
     if (aux.mpi_gzip_reader != NULL) {
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
         if (swbwa_output_ordered_finish(swbwa_mpi_gzip_chunk_count(aux.mpi_gzip_reader)) != 0)
             swbwa_mpi_abort("failed to finalize gzip ordered chunk count");
 #endif
-        if (swbwa_mpi_gzip_report(aux.mpi_gzip_reader, stderr) != 0)
+        /* The decoder owns the metrics until close. Defer log I/O, not close. */
+        double snapshot_start = GetTime();
+        FILE *snapshot = open_memstream(&reader_report, &reader_report_size);
+        if (!snapshot)
+            swbwa_mpi_abort("failed to buffer MPI gzip input metrics");
+        int report_rc = swbwa_mpi_gzip_report(aux.mpi_gzip_reader, snapshot);
+        if (fclose(snapshot) != 0 || report_rc != 0)
             swbwa_mpi_abort("failed to report MPI gzip input metrics");
+        snapshot_s = GetTime() - snapshot_start;
         swbwa_mpi_gzip_close(aux.mpi_gzip_reader);
         aux.mpi_gzip_reader = NULL;
     }
@@ -1857,6 +1868,28 @@ int main_mem(int argc, char *argv[])
     }
 #endif
     swbwa_host_workers_destroy();
+#if SWBWA_USE_MPI
+#if !SWBWA_ENABLE_GZIP_INPUT
+    const double snapshot_s = 0;
+#endif
+    const double workers_end = GetTime();
+#if SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC
+#if SWBWA_ENABLE_GZIP_INPUT
+    if (!gzip_input)
+#endif
+        swbwa_mpi_fastq_scheduler_finish();
+#endif
+    const double input_end = GetTime();
+    if (swbwa_output_finish() != 0)
+        swbwa_pipeline_fatal(__func__, "failed to finish SAM output: %s", strerror(errno));
+    const double output_end = GetTime();
+#if SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC || SWBWA_OUTPUT_SINGLE_FILE
+    if (swbwa_mpi_progress_thread_stop() != 0)
+        swbwa_pipeline_fatal(__func__, "MPI progress thread failed: %s", strerror(errno));
+#endif
+    /* Stop before opening rank logs. Reduce elapsed times per rank, not phase maxima. */
+    const double finish_end = GetTime();
+#endif
 #if SWBWA_USE_MPI || SWBWA_OUTPUT_RMA_ONLY
     {
         const char *prefix = getenv("SWBWA_RANK_REPORT_PREFIX");
@@ -1882,6 +1915,19 @@ int main_mem(int argc, char *argv[])
         }
     }
 #endif
+#if SWBWA_USE_MPI
+    const double log_open_end = GetTime();
+    const int private_logs = swbwa_mpi_reports_begin(saved_report_stderr >= 0);
+    const double log_ready = GetTime();
+#if SWBWA_ENABLE_GZIP_INPUT
+    if (reader_report) {
+        if (fwrite(reader_report, 1, reader_report_size, stderr) != reader_report_size)
+            swbwa_mpi_abort("failed to write MPI gzip input metrics");
+        /* open_memstream uses libc, outside the tracked host allocator. */
+        (free)(reader_report);
+    }
+#endif
+#endif
 #if SWBWA_USE_MPI && \
     SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC
 #if SWBWA_ENABLE_GZIP_INPUT
@@ -1903,13 +1949,13 @@ int main_mem(int argc, char *argv[])
 	}
 #endif
 #endif
-	if (swbwa_output_close() != 0)
-		swbwa_pipeline_fatal(__func__, "failed to close SAM output: %s", strerror(errno));
-#if SWBWA_USE_MPI && \
-    (SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC || \
-     SWBWA_OUTPUT_SINGLE_FILE)
-	if (swbwa_mpi_progress_thread_stop() != 0)
-		swbwa_pipeline_fatal(__func__, "MPI progress thread failed: %s", strerror(errno));
+#if SWBWA_USE_MPI
+    const double input_report_end = GetTime();
+#endif
+    if (swbwa_output_close() != 0)
+        swbwa_pipeline_fatal(__func__, "failed to close SAM output: %s", strerror(errno));
+#if SWBWA_USE_MPI
+    const double output_report_end = GetTime();
 #endif
 
 	swbwa_mpi_progress_thread_report();
@@ -1920,6 +1966,24 @@ int main_mem(int argc, char *argv[])
 #endif
     print_timing_report();
     if (bwa_verbose >= 4 && !no_mt_io) kt_pipeline_wait_report();
+#if SWBWA_USE_MPI
+    swbwa_mpi_reports_end();
+    if (bwa_verbose >= 4) {
+        const double report_end = GetTime();
+        fprintf(stderr, "[SWBWA finalization rank %06d/%06d] pipeline_s=%.6f mandatory_s=%.6f"
+                " combined_s=%.6f decoder_workers_s=%.6f scheduler_s=%.6f output_s=%.6f"
+                " progress_stop_s=%.6f snapshot_s=%.6f private_logs=%d log_open_s=%.6f"
+                " log_agree_s=%.6f input_report_s=%.6f output_report_s=%.6f"
+                " other_report_s=%.6f reports_s=%.6f\n",
+                swbwa_mpi_rank(), swbwa_mpi_size(), pipeline_end - t0,
+                finish_end - pipeline_end - snapshot_s, finish_end - t0 - snapshot_s,
+                workers_end - pipeline_end - snapshot_s, input_end - workers_end,
+                output_end - input_end, finish_end - output_end, snapshot_s, private_logs,
+                log_open_end - finish_end, log_ready - log_open_end,
+                input_report_end - log_ready, output_report_end - input_report_end,
+                report_end - output_report_end, report_end - finish_end + snapshot_s);
+    }
+#endif
 #if SWBWA_USE_MPI || SWBWA_OUTPUT_RMA_ONLY
     if (saved_report_stderr >= 0) {
         if (fflush(stderr) != 0)

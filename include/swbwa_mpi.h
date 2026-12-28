@@ -31,6 +31,9 @@ void swbwa_mpi_progress_pipeline_done(void);
 int swbwa_mpi_progress_thread_active(void);
 int swbwa_mpi_progress_thread_stop(void);
 void swbwa_mpi_progress_thread_report(void);
+/* Collective: bypass ordered printing only when every rank owns its log. */
+int swbwa_mpi_reports_begin(int private_log);
+void swbwa_mpi_reports_end(void);
 void swbwa_mpi_print_rank_ordered(void (*printer)(void));
 void swbwa_mpi_abort(const char *message);
 
@@ -64,6 +67,8 @@ void swbwa_mpi_fastq_scheduler_record_stage2(int64_t chunk_id,
                                              double seconds);
 void swbwa_mpi_fastq_scheduler_stats(int64_t *chunks, int64_t *records,
                                      int64_t *bytes);
+/* Release MPI and input resources now; close still prints and frees diagnostics. */
+void swbwa_mpi_fastq_scheduler_finish(void);
 void swbwa_mpi_fastq_scheduler_close(void);
 #endif
 

@@ -45,6 +45,9 @@ int swbwa_output_write_prepared_chunk(int64_t id, int64_t start, int64_t end,
  * Legacy encoding APIs must not run concurrently with producer preparation. */
 int swbwa_output_release_prepared_chunk(void *handle);
 int swbwa_output_flush(void);
+/* Finish and validate the stream before printing diagnostics. Always call
+ * close afterwards; close alone still performs both steps. */
+int swbwa_output_finish(void);
 int swbwa_output_close(void);
 const char *swbwa_output_name(void);
 

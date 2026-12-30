@@ -11,20 +11,27 @@ test64
 Makefile.bak
 bwamem-lite
 .DS_Store
-*.codex.backup
 __pycache__/
 *.pyc
-correctness_results/**/*.lock
+/data.bin
+/data.bin2
 
-# Local benchmark controllers and interrupted attempts
-correctness_results/**/controller.log
-correctness_results/**/controller.pid
-correctness_results/**/controller.rc
-correctness_results/**/driver.pid
-correctness_results/mpi_fine2_hash_1n6_20260825/
-correctness_results/*_aborted_*/
+# Local data, alignment output, and experiment logs
+/correctness_results/
+/results/
+*.log
+*.sam
+*.sam.gz
+*.bam
+*.fastq
+*.fastq.gz
+*.fq
+*.fq.gz
 
-# Private operational documents must not be committed.
-DEVELOPMENT_HANDOFF_ZH.md
-TESTING_GUIDE_ZH.md
-big4_A_单节点崩溃_完整诊断.md
+# Private workspace files
+.codex*/
+*.codex.backup
+AGENTS.md
+*HANDOFF*.md
+*TESTING_GUIDE*.md
+*诊断*.md

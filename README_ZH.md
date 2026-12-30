@@ -250,6 +250,10 @@ MPI gzip 在解压过程中始终在线累计精确 global read ID，不受此�
 
 动态 MPI 输入默认使用 `MPI_TAIL_PERCENT=auto`。单 rank 一律不拆尾块。设进程数为 P，原始块数为 N，多 rank 将最后 min(P, ceil(N/10)) 个块的目标大小减半。普通 FASTQ 按 R1 字节划分并对齐记录；gzip 的 `SWBWA_GZIP_DYNAMIC_TRANSFER=local` 或 `direct` 按记录数划分，且只拆最后一个窗口内未发布的块。静态调度、旧的 staged gzip、需要按完整批次推断插入片段分布的 PE 路径均保留原有边界。
 
+普通 FASTQ 的多进程自动调度还会在常规块字节数为偶数、尾部之前有超过 2P 个常规块时，把最前面的 P 个块各分成两半。这样可以更早开始计算，后续字节边界不变。
+
+普通 SAM 的多进程有序输出默认在打包时由辅助线程预约偏移，写入前等待偏移就绪。设置 `SWBWA_PLAIN_PREFIX_AHEAD=0` 恢复同步预约。仅 RMA 模式仍使用同步预约。预约总时长与打包重叠，`writer_wait_s` 是 Writer 实际等待偏移的时间。
+
 所有 `single_ordered` 输出共用两个 64 位 RMA 变量：下一个块 ID 和输出偏移。当前块先完成偏移更新，再交出块 ID。等待者按块 ID 距离自适应轮询，rank 0 批量推进 MPI。设置 `SWBWA_ORDERED_POLL_US=0` 可改成仅让出 CPU、单次推进。两种输入都在结束时校验块总数和输出字节数。
 
 自适应模式下，rank 0 的常规探测批量为 `b=min(2P,128)`，P 是总进程数。读入期间，`SWBWA_ORDERED_EXTRA_PROBES` 限制 Writer 短暂等待时两次定时休眠之间的追加探测次数。默认 `auto` 最多追加 `2P-b` 次；非负整数取其与自动预算的较小值。`0` 关闭读入期间的加速探测。

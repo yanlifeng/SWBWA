@@ -312,6 +312,7 @@ typedef struct {
     int64_t *claimed_chunk_ids;
     swbwa_chunk_debug_t *chunk_debug;
     int64_t body_chunk_count;
+    int64_t split_head;  /* number of nominal chunks split at startup */
     int64_t medium_chunk_count;
     int64_t chunk_count;
     int64_t chunk_bytes;
@@ -1210,6 +1211,9 @@ static int64_t chunk_nominal_offset(int64_t index)
     if (index >= chunk_scheduler.chunk_count)
         return chunk_scheduler.file_size;
 
+    if (index <= 2 * chunk_scheduler.split_head)
+        return index * (chunk_scheduler.chunk_bytes / 2);
+    index -= chunk_scheduler.split_head;
     if (index <= chunk_scheduler.body_chunk_count)
         return index * chunk_scheduler.chunk_bytes;
 
@@ -1453,6 +1457,15 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
             chunk_scheduler.tail_bytes = chunk_scheduler.file_size - chunk_scheduler.tail_start;
             chunk_scheduler.micro_chunk_bytes = plan.count > plan.body ? plan.width : 0;
             chunk_scheduler.fine_start = chunk_scheduler.file_size;
+            /* Start processing after half a chunk without moving the
+             * steady-state or tail boundaries. */
+            if (mpi_size > 1 && chunk_scheduler.chunk_bytes % 2 == 0 &&
+                chunk_scheduler.body_chunk_count > 2LL * mpi_size) {
+                chunk_scheduler.split_head = mpi_size;
+                chunk_scheduler.chunk_count += chunk_scheduler.split_head;
+                if (!mpi_rank && chunk_scheduler.debug_enabled)
+                    fprintf(stderr, "[MPI input] half_head=%lld\n", 2LL * mpi_size);
+            }
             if (!mpi_rank)
                 fprintf(stderr, "[MPI rank tail] ranks=%d body=%lld pieces=%lld width=%lld\n",
                         mpi_size, (long long)plan.body, (long long)(plan.count - plan.body),

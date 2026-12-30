@@ -19,6 +19,8 @@ int swbwa_host_workers_try_run(swbwa_host_work_fn function, void *data);
 /* Dedicated blocking-I/O workers share MPEs, but not the compute dispatch lock.
  * Lazily initialized; return -1/errno if creation or binding fails. */
 int swbwa_host_io_workers_run(swbwa_host_work_fn function, void *data);
+/* Positioned reads must not hold up output packing or blocking writes. */
+int swbwa_host_read_workers_run(swbwa_host_work_fn function, void *data);
 void swbwa_host_workers_destroy(void);
 #else
 static inline int swbwa_host_workers_init(void) { return 0; }
@@ -37,6 +39,11 @@ static inline int swbwa_host_workers_try_run(swbwa_host_work_fn function, void *
     return 1;
 }
 static inline int swbwa_host_io_workers_run(swbwa_host_work_fn function, void *data)
+{
+    function(data, 0, 1);
+    return 0;
+}
+static inline int swbwa_host_read_workers_run(swbwa_host_work_fn function, void *data)
 {
     function(data, 0, 1);
     return 0;

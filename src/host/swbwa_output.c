@@ -113,10 +113,10 @@ typedef struct {
     uint64_t gzip_file_bytes;
     int gzip_parallel_write;
     int gzip_prepare_output;
-    int gzip_prefix_ahead;
     unsigned gzip_iov_limit;
     double gzip_write_wall_seconds;
 #endif
+    enum { PREFIX_SYNC, PREFIX_PLAIN, PREFIX_GZIP } prefix_mode;
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD
     int discard_hash_enabled;
 #endif
@@ -148,7 +148,7 @@ typedef struct {
 
 static swbwa_output_state_t output_state;
 
-#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED && SWBWA_ENABLE_GZIP_OUTPUT
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
 typedef struct prefix_request {
     void *handle;
     int64_t id;
@@ -684,7 +684,6 @@ static int reserve_ordered(int64_t id, uint64_t bytes, uint64_t *offset,
     return 0;
 }
 
-#if SWBWA_ENABLE_GZIP_OUTPUT
 static void *prefix_worker(void *unused)
 {
     int binding_error = 0;
@@ -756,7 +755,7 @@ static void *prefix_worker(void *unused)
 static int prefix_start(void)
 {
     int error, level;
-    if (!output_state.gzip_prefix_ahead) return 0;
+    if (output_state.prefix_mode == PREFIX_SYNC) return 0;
     if (MPI_Query_thread(&level) != MPI_SUCCESS || level < MPI_THREAD_MULTIPLE) {
         errno = ENOTSUP;
         return -1;
@@ -821,14 +820,14 @@ static int prefix_stop(void)
 
 static void prefix_report(void)
 {
-    if (!output_state.gzip_prefix_ahead) return;
-    fprintf(stderr, "[SWBWA gzip prefix rank %06d/%06d] ahead=1 submitted=%" PRIu64
+    if (output_state.prefix_mode == PREFIX_SYNC) return;
+    fprintf(stderr, "[SWBWA %s prefix rank %06d/%06d] ahead=1 submitted=%" PRIu64
             " writer_wait_s=%.6f error=%d idle_probes=%" PRIu64 " idle_probe_s=%.6f\n",
+            output_state.prefix_mode == PREFIX_GZIP ? "gzip" : "plain",
             swbwa_mpi_rank(), swbwa_mpi_size(), prefix_ahead.submitted,
             prefix_ahead.writer_wait_s, prefix_ahead.error, prefix_ahead.idle_probes,
             prefix_ahead.idle_probe_s);
 }
-#endif
 
 int swbwa_output_ordered_skip(int64_t id)
 {
@@ -1010,8 +1009,8 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
         {
             const char *ahead = getenv("SWBWA_GZIP_PREFIX_AHEAD");
             if (ahead && strcmp(ahead, "0") && strcmp(ahead, "1")) { errno = EINVAL; goto fail; }
-            output_state.gzip_prefix_ahead = ahead && !strcmp(ahead, "1") &&
-                output_state.gzip_prepare_output;
+            if (ahead && !strcmp(ahead, "1") && output_state.gzip_prepare_output)
+                output_state.prefix_mode = PREFIX_GZIP;
         }
 #endif
         output_state.gzip = swbwa_gzip_output_create(SWBWA_CPE_COUNT);
@@ -1021,6 +1020,25 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
     }
 #endif
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+#if SWBWA_USE_MPI && !SWBWA_OUTPUT_RMA_ONLY
+    if (!gzip && swbwa_mpi_size() > 1) {
+        const char *ahead = getenv("SWBWA_PLAIN_PREFIX_AHEAD");
+        int invalid = ahead && strcmp(ahead, "0") && strcmp(ahead, "1");
+        int any_invalid;
+        /* Reject a bad setting on any rank before rank 0 truncates the file. */
+        if (mpi_check(MPI_Allreduce(&invalid, &any_invalid, 1, MPI_INT, MPI_MAX,
+                                    MPI_COMM_WORLD), "MPI_Allreduce for plain prefix") != 0)
+            goto fail;
+        if (any_invalid) {
+            if (invalid)
+                fprintf(stderr, "[E::output rank %d] SWBWA_PLAIN_PREFIX_AHEAD must be 0 or 1\n",
+                        swbwa_mpi_rank());
+            errno = EINVAL;
+            goto fail;
+        }
+        if (!ahead || *ahead == '1') output_state.prefix_mode = PREFIX_PLAIN;
+    }
+#endif
     {
         const char *value = getenv("SWBWA_ORDERED_POLL_US");
         char *end;
@@ -1186,8 +1204,13 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
     if (output_state.name == NULL) goto fail;
 #endif
 
-#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED && SWBWA_ENABLE_GZIP_OUTPUT
-    if (prefix_start() != 0) goto fail_locked_window;
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    if (prefix_start() != 0) {
+        /* The plain writer can still publish synchronously on this rank. */
+        if (output_state.prefix_mode != PREFIX_PLAIN) goto fail_locked_window;
+        fprintf(stderr, "[W::output] using synchronous plain prefix: %s\n", strerror(errno));
+        output_state.prefix_mode = PREFIX_SYNC;
+    }
 #endif
     output_state.opened = 1;
     return 0;
@@ -1704,33 +1727,41 @@ int swbwa_output_release_prepared_chunk(void *handle)
 #endif
 }
 
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+static int prefix_submit(int64_t id, uint64_t bytes, void *handle)
+{
+    prefix_request_t *request;
+    int error;
+    prefix_check(pthread_mutex_lock(&prefix_ahead.mutex));
+    error = prefix_ahead.error;
+    request = prefix_find(NULL);
+    if (!error && (id <= prefix_ahead.last_id || prefix_find(handle))) error = EINVAL;
+    if (!error && !request) error = EAGAIN;
+    if (!error) {
+        *request = (prefix_request_t){.handle=handle, .id=id, .bytes=bytes};
+        if (prefix_ahead.last) prefix_ahead.last->next = request;
+        else prefix_ahead.first = request;
+        prefix_ahead.last = request;
+        prefix_ahead.last_id = id;
+        ++prefix_ahead.submitted;
+        prefix_check(pthread_cond_broadcast(&prefix_ahead.changed));
+    }
+    prefix_check(pthread_mutex_unlock(&prefix_ahead.mutex));
+    if (error) { errno = error; return -1; }
+    return 0;
+}
+#endif
+
 int swbwa_output_publish_prepared_chunk(int64_t id, int reads, void *handle)
 {
 #if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED && SWBWA_ENABLE_GZIP_OUTPUT
-    if (prefix_ahead.started && handle) {
-        prefix_request_t *request;
+    if (output_state.prefix_mode == PREFIX_GZIP && prefix_ahead.started && handle) {
         const struct iovec *vectors;
         unsigned count;
         uint64_t raw_bytes, bytes;
-        int error;
         if (id < 0 || swbwa_gzip_output_batch_data(output_state.gzip, handle, reads,
                 &vectors, &count, &raw_bytes, &bytes)) { errno = EINVAL; return -1; }
-        prefix_check(pthread_mutex_lock(&prefix_ahead.mutex));
-        error = prefix_ahead.error;
-        request = prefix_find(NULL);
-        if (!error && (id <= prefix_ahead.last_id || prefix_find(handle))) error = EINVAL;
-        if (!error && !request) error = EAGAIN;
-        if (!error) {
-            *request = (prefix_request_t){.handle=handle, .id=id, .bytes=bytes};
-            if (prefix_ahead.last) prefix_ahead.last->next = request;
-            else prefix_ahead.first = request;
-            prefix_ahead.last = request;
-            prefix_ahead.last_id = id;
-            ++prefix_ahead.submitted;
-            prefix_check(pthread_cond_broadcast(&prefix_ahead.changed));
-        }
-        prefix_check(pthread_mutex_unlock(&prefix_ahead.mutex));
-        if (error) { errno = error; return -1; }
+        return prefix_submit(id, bytes, handle);
     }
 #else
     (void)id; (void)reads; (void)handle;
@@ -1898,6 +1929,12 @@ static int output_write_chunk(int64_t id, int64_t start, int64_t end,
             output_state.extent_capacity = capacity;
         }
         task.packed = output_state.buffer;
+#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+        /* The worker needs only the length. Its opaque key stays alive until
+         * prefix_wait, before the packed buffer can be written or reused. */
+        if (output_state.prefix_mode == PREFIX_PLAIN && prefix_submit(id, bytes, &task))
+            return -1;
+#endif
         clock_start = output_debug_now();
         swbwa_host_workers_run_ready(pack_chunk, &task);
         output_state.chunk_pack_seconds += output_debug_now() - clock_start;
@@ -1939,7 +1976,12 @@ static int output_write_chunk(int64_t id, int64_t start, int64_t end,
         output_state.used = bytes;
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
         uint64_t offset;
-        if (reserve_ordered(id, bytes, &offset, 1) != 0) return -1;
+        if (output_state.prefix_mode == PREFIX_PLAIN) {
+#if SWBWA_OUTPUT_HASH_SINK
+            if (seqs && output_state.debug_enabled) hash_sam_batch(seqs, sam_lengths, reads);
+#endif
+            if (prefix_wait(&task, id, bytes, &offset)) return -1;
+        } else if (reserve_ordered(id, bytes, &offset, 1) != 0) return -1;
 #if !SWBWA_OUTPUT_RMA_ONLY
         if (pwrite_all(output_state.fd, output_state.buffer, bytes, offset) != 0)
             return -1;
@@ -1983,7 +2025,7 @@ int swbwa_output_write_prepared_chunk(int64_t id, int64_t start, int64_t end,
 {
     int result = output_write_chunk(id, start, end, seqs, sam_lengths, reads, paired, handle);
 #if SWBWA_OUTPUT_HASH_SINK
-    if (!result && seqs && output_state.debug_enabled)
+    if (!result && seqs && output_state.debug_enabled && output_state.prefix_mode != PREFIX_PLAIN)
         hash_sam_batch(seqs, sam_lengths, reads);
 #endif
     int saved = errno;
@@ -2271,7 +2313,7 @@ int swbwa_output_finish(void)
     }
 #endif
     if (swbwa_output_flush() != 0) status = -1;
-#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED && SWBWA_ENABLE_GZIP_OUTPUT
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
     if (prefix_stop() != 0) status = -1;
 #endif
 #if SWBWA_ENABLE_GZIP_OUTPUT
@@ -2397,11 +2439,11 @@ int swbwa_output_close(void)
     int status = swbwa_output_finish();
     /* A pending batch or an active sample can still be released and retried. */
     if (!output_state.finished) return status;
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    prefix_report();
+#endif
 #if SWBWA_ENABLE_GZIP_OUTPUT
     if (output_state.gzip) {
-#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
-        prefix_report();
-#endif
         swbwa_gzip_output_report(output_state.gzip, stderr, swbwa_mpi_rank(), swbwa_mpi_size());
         fprintf(stderr, "[SWBWA gzip sink rank %06d/%06d] parallel_write=%d iov_limit=%u write_wall_s=%.6f"
                 " syscall_worker_s=%.6f\n", swbwa_mpi_rank(), swbwa_mpi_size(),

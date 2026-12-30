@@ -287,11 +287,21 @@ the last min(P, ceil(N/10)) chunks. Plain ranges use R1 bytes; gzip
 (`SWBWA_GZIP_DYNAMIC_TRANSFER=local` or `direct`) uses complete records and
 only splits unpublished chunks in the final window. Static, staged gzip and
 exact inferred-PE batches keep their existing boundaries.
+For plain byte ranges in auto mode with multiple ranks, the first P nominal
+chunks are also halved when the width is even and more than 2P full-size
+chunks precede the tail. This shortens the initial input wait without
+changing the remaining byte ranges.
 `SWBWA_MPI_TAIL_PERCENT=0` disables refinement at runtime. A positive value
 selects the legacy plain-only percentage policy (quarter chunks, then quarter
 again for the last two waves unless `SWBWA_MPI_FINE_TAIL_WAVES=0`).
 
 All `single_ordered` writers use one two-word RMA cursor (next chunk ID and byte offset). Each owner completes its byte update before handing off the ID. Waiting writers pace polling by ID distance; rank 0 batches MPI progress. `SWBWA_ORDERED_POLL_US=0` selects yield-only polling and single probes. The final chunk count and byte extent are checked for both input formats.
+
+For multi-rank ordered plain output, a helper reserves the offset while the
+writer packs the chunk. The writer waits for the offset before writing.
+`SWBWA_PLAIN_PREFIX_AHEAD=0` restores synchronous reservation. RMA-only runs
+remain synchronous. The reported reservation time overlaps packing; only
+`writer_wait_s` counts the residual wait at that handoff.
 
 In adaptive mode, rank 0 normally issues `b=min(2P,128)` probes per batch
 for P ranks. During input, `SWBWA_ORDERED_EXTRA_PROBES` limits extra

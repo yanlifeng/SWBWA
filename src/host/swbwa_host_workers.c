@@ -42,6 +42,13 @@ static host_worker_pool_t io_pool = {
     .done = PTHREAD_COND_INITIALIZER,
     .name = "MPE I/O helpers"
 };
+static host_worker_pool_t read_pool = {
+    .dispatch = PTHREAD_MUTEX_INITIALIZER,
+    .mutex = PTHREAD_MUTEX_INITIALIZER,
+    .work = PTHREAD_COND_INITIALIZER,
+    .done = PTHREAD_COND_INITIALIZER,
+    .name = "MPE read helpers"
+};
 
 static int current_cg(void)
 {
@@ -197,19 +204,32 @@ int swbwa_host_workers_try_run(swbwa_host_work_fn function, void *data)
     return 1;
 }
 
-int swbwa_host_io_workers_run(swbwa_host_work_fn function, void *data)
+static int run_io(host_worker_pool_t *pool, swbwa_host_work_fn function, void *data)
 {
-    pthread_mutex_lock(&io_pool.dispatch);
-    if (init_locked(&io_pool) != 0) {
-        pthread_mutex_unlock(&io_pool.dispatch);
+    pthread_mutex_lock(&pool->dispatch);
+    if (init_locked(pool) != 0) {
+        pthread_mutex_unlock(&pool->dispatch);
         return -1;
     }
-    run_locked(&io_pool, function, data);
+    run_locked(pool, function, data);
     return 0;
+}
+
+int swbwa_host_io_workers_run(swbwa_host_work_fn function, void *data)
+{
+    return run_io(&io_pool, function, data);
+}
+
+int swbwa_host_read_workers_run(swbwa_host_work_fn function, void *data)
+{
+    return run_io(&read_pool, function, data);
 }
 
 void swbwa_host_workers_destroy(void)
 {
+    pthread_mutex_lock(&read_pool.dispatch);
+    destroy_locked(&read_pool);
+    pthread_mutex_unlock(&read_pool.dispatch);
     pthread_mutex_lock(&io_pool.dispatch);
     destroy_locked(&io_pool);
     pthread_mutex_unlock(&io_pool.dispatch);

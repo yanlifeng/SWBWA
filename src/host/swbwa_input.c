@@ -67,11 +67,20 @@ typedef struct {
     int errors[SWBWA_HOST_MPE_THREADS];
 } input_task_t;
 
-static size_t slice_boundary(size_t length, int index, int count)
+static size_t slice_boundary(const swbwa_input_slice_t *slice, int index, int count)
 {
+    size_t length = slice->length;
     size_t remainder = length % (size_t)count;
-    return length / (size_t)count * (size_t)index +
-           ((size_t)index < remainder ? (size_t)index : remainder);
+    size_t pos = length / (size_t)count * (size_t)index +
+                 ((size_t)index < remainder ? (size_t)index : remainder);
+#if SWBWA_USE_MPI && !SWBWA_ENABLE_HADA
+    /* Avoid sharing a 128 KiB file region across adjacent large reads.
+     * Round only interior cuts; keep the adjustment below 1/32 of a slice. */
+    const size_t region = 128u << 10;
+    if (index > 0 && index < count && length / (size_t)count >= 32 * region)
+        pos -= ((uint64_t)slice->offset + pos) % region;
+#endif
+    return pos;
 }
 
 static void read_slices(void *opaque, int worker, int workers)
@@ -79,7 +88,7 @@ static void read_slices(void *opaque, int worker, int workers)
     input_task_t *task = opaque;
     swbwa_input_result_t *result;
     swbwa_input_usage_t before = {0}, after;
-    int input;
+    int pass;
 
     if (workers < task->readers) {
         task->errors[worker] = EINVAL;
@@ -88,10 +97,13 @@ static void read_slices(void *opaque, int worker, int workers)
     if (worker >= task->readers) return;
     result = &task->results[worker];
     if (task->profile) swbwa_input_usage_sample(&before);
-    for (input = 0; input < task->input_count; ++input) {
+    /* Spread the first wave of paired reads across both files. Each worker
+     * still owns the same slices, and max_input refers to the actual mate. */
+    for (pass = 0; pass < task->input_count; ++pass) {
+        int input = SWBWA_USE_MPI && (worker & 1) ? task->input_count - 1 - pass : pass;
         const swbwa_input_slice_t *slice = &task->inputs[input];
-        size_t pos = slice_boundary(slice->length, worker, task->readers);
-        size_t end = slice_boundary(slice->length, worker + 1, task->readers);
+        size_t pos = slice_boundary(slice, worker, task->readers);
+        size_t end = slice_boundary(slice, worker + 1, task->readers);
         while (pos < end) {
             size_t length = end - pos > INT_MAX ? INT_MAX : end - pos;
             int64_t offset = slice->offset + (int64_t)pos;
@@ -155,7 +167,12 @@ int swbwa_input_read(const swbwa_input_slice_t *inputs, int input_count,
     task.profile = profile;
     start = input_now();
     if (readers == 1) read_slices(&task, 0, 1);
+#if SWBWA_USE_MPI
+    /* A slow pread must not force the writer's six slices onto one MPE. */
+    else if (swbwa_host_read_workers_run(read_slices, &task) != 0) return -1;
+#else
     else swbwa_host_workers_run(read_slices, &task);
+#endif
     result->wall_seconds = input_now() - start;
     for (i = 0; i < readers; ++i) {
         const swbwa_input_result_t *part = &task.results[i];

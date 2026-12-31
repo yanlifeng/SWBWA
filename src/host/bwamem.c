@@ -2170,21 +2170,22 @@ static struct {
 
 static void swbwa_codec_dispatch_configure(void)
 {
-    const char *value = getenv("SWBWA_GZIP_CPE_DISPATCH");
-    if (value && strcmp(value, "processor") && strcmp(value, "reader") && strcmp(value, "hybrid"))
+    const char *setting = getenv("SWBWA_GZIP_CPE_DISPATCH");
+    const char *value = setting ? setting : (SWBWA_ENABLE_GZIP_INPUT ? "hybrid" : "processor");
+    if (strcmp(value, "processor") && strcmp(value, "reader") && strcmp(value, "hybrid"))
         err_fatal(__func__, "SWBWA_GZIP_CPE_DISPATCH must be processor, reader or hybrid");
 #if SWBWA_ENABLE_GZIP_INPUT
-    swbwa_codec_mpe_fallback = value && !strcmp(value, "hybrid");
+    swbwa_codec_mpe_fallback = !strcmp(value, "hybrid");
 #else
-    if (value && !strcmp(value, "hybrid"))
+    if (!strcmp(value, "hybrid"))
         err_fatal(__func__, "hybrid codec dispatch requires gzip input");
 #endif
 #if SWBWA_USE_CROSS_SEGMENT
-    swbwa_codec_reader_dispatch = value && strcmp(value, "processor");
+    swbwa_codec_reader_dispatch = strcmp(value, "processor") != 0;
 #endif
-    if (bwa_verbose >= 4 || (value && strcmp(value, "processor")))
+    if (bwa_verbose >= 4 || (setting && strcmp(setting, "processor")))
         fprintf(stderr, "[CPE codec dispatch rank=%d] requested=%s effective=%s mpe_fallback=%d\n",
-                swbwa_mpi_rank(), value ? value : "processor",
+                swbwa_mpi_rank(), value,
                 swbwa_codec_reader_dispatch ? "reader" : "processor", swbwa_codec_mpe_fallback);
 }
 

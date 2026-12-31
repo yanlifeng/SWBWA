@@ -26,8 +26,8 @@ int swbwa_output_write_chunk(int64_t id, int64_t start, int64_t end,
  * Encoder calls must stay on their runtime-owning thread, not arbitrary helpers. */
 int swbwa_output_prepare_chunk(const bseq1_t *seqs, const int *sam_lengths,
                                int reads, void **handle);
-/* Producer-only, after prepare and before queue publication. Optional ordered
- * gzip prefix-ahead mode enqueues only ID/size metadata, never SAM bytes.
+/* Producer-only, after prepare and before queue publication. Ordered MPI gzip
+ * output queues ID/size metadata by default (SWBWA_GZIP_PREFIX_AHEAD=0 opts out).
  * Announced handles MUST be consumed by write_prepared_chunk in FIFO order;
  * they cannot be cancelled/released unwritten. Disabled modes are no-ops. */
 int swbwa_output_publish_prepared_chunk(int64_t id, int reads, void *handle);

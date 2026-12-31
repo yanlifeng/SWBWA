@@ -87,14 +87,16 @@ scheduling, `SWBWA_GZIP_DYNAMIC_TRANSFER=local` favors resident data for
 the first round of claims in each window. Consumers fetch remote fragments
 directly from decoder ranks. Later claims follow global chunk order.
 
-Two independent runtime options control pipeline overlap. Set them on all
-ranks before launching a job:
+Two gzip optimizations are enabled by default. Apply overrides on all ranks:
 
 * `SWBWA_GZIP_CPE_DISPATCH=hybrid` lets the reader use available MPEs
-  when alignment occupies the CPEs. By default the processor dispatches
-  codec work.
-* `SWBWA_GZIP_PREFIX_AHEAD=1` enables asynchronous offset reservation
-  for prepared, ordered gzip output. It is off by default.
+  when alignment occupies the CPEs. In `cgs_cross`, the reader can also
+  dispatch decoding directly to idle CPEs. Set it to `processor` to route
+  decoding through the processor. Compression stays on the processor.
+* `SWBWA_GZIP_PREFIX_AHEAD=1` reserves ordered MPI file offsets as soon as
+  compressed chunk sizes are known, before the writer consumes the chunks.
+  Set it to `0` for synchronous reservations. Disabling output preparation
+  (`SWBWA_GZIP_PREPARE_OUTPUT=0`) also disables advance reservations.
 
 ## Common alignment options
 

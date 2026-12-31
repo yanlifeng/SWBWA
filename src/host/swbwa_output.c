@@ -630,7 +630,7 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
         {
             const char *ahead = getenv("SWBWA_GZIP_PREFIX_AHEAD");
             if (ahead && strcmp(ahead, "0") && strcmp(ahead, "1")) { errno = EINVAL; goto fail; }
-            if (ahead && !strcmp(ahead, "1") && output_state.gzip_prepare_output)
+            if ((!ahead || *ahead == '1') && output_state.gzip_prepare_output)
                 output_state.prefix_mode = PREFIX_GZIP;
         }
 #endif

@@ -21,14 +21,12 @@ void swbwa_cpe_runtime_unlock(void);
 double swbwa_alignment_runtime_wait_seconds(void);
 
 /* Synchronous launch of a swbwa_codec_batch from src/gzip/codec_job.h.
- * Requires completed runtime/pool initialization in main_mem. Standard modes
- * use spawn/join on the processor/main thread; reader/writer requests in all
- * modes use the shared pipeline dispatcher by default. In cgs_cross,
- * SWBWA_GZIP_CPE_DISPATCH=reader lets decoding callers publish to the persistent
- * dispatcher under the runtime lock, after initialization on the main thread.
- * With gzip input enabled, hybrid may instead decode on the available MPE helper
- * pool while CPEs are occupied; both decoding backends use independent buffers.
- * Compression still uses the processor; standard modes retain main-thread launches.
+ * Requires completed runtime/pool initialization in main_mem. With gzip input,
+ * hybrid dispatch is the default: decoding can borrow MPE helpers while CPEs
+ * are busy. In cgs_cross, hybrid and reader modes can also submit decode work
+ * directly to the persistent dispatcher after main-thread initialization.
+ * Standard modes keep CPE spawn/join on the processor/main thread.
+ * Compression always uses the processor.
  * Do not launch codecs from arbitrary helper threads.
  * Acquires the lock internally; callers must NOT already own it.
  * The batch and every referenced buffer must remain live until return.

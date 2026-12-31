@@ -19,20 +19,16 @@ AR  = ar
 # CPE_KERNEL_OPT: 0 | 1 (default: 1)
 # CPE_LDM_MODE:   0 (off) | 1 (legacy tiered pool) | 2 (manual) | 3 (unified pool)
 # Unified pool defaults on for cgs_cross+pool; other builds use manual.
-# OUTPUT_MODE:   split | single_unordered | single_ordered | discard
-# OUTPUT_SINK:   file (default) | hash (preserve output layout, omit file writes)
+# OUTPUT_MODE:   split | single_unordered | single_ordered
 # GZIP_OUTPUT:   0 | 1 (.gz output; independent of GZIP_INPUT)
 # HADA_IO:       0 | 1 (enable the optional HADA client; requires USE_MPI=0)
-# OUTPUT_RMA_ONLY: 0 | 1 (dynamic single-file benchmark, no disk writes)
-# DISCARD_HASH_BYTES: 0 hashes each full SAM blob; N is profiling only
-# CPE_DISCARD_DIGEST: 0 | 1 (opt-in shortcut for full discard, non-MPI cross+pool)
 # MPI-only options:
 #   MPI_INPUT_MODE: static | dynamic
-#   MPI_EXACT_READ_INDEX: 0 | 1 (default 1: pre-scan plain FASTQ for exact n_processed;
-#                               gzip always counts exact read IDs online)
+#   MPI_EXACT_READ_INDEX: 0 | 1 (default 1: exact plain FASTQ ordinals;
+#                               gzip always counts records online)
 #   MPI_TAIL_PERCENT: auto (rank wave), 0 (off), 1..100 (legacy plain)
-EXEC_MODE           ?= single
-CPE_ALLOCATOR       ?= system
+EXEC_MODE           ?= cgs_cross
+CPE_ALLOCATOR       ?= $(if $(filter cgs_cross,$(EXEC_MODE)),pool,system)
 HOST_MALLOC_WRAPPER ?= 1
 HOST_MALLOC_STATS   ?= 0
 HOST_MPE_THREADS    ?= $(if $(filter cgs_cross:% cgs:pool,$(EXEC_MODE):$(CPE_ALLOCATOR)),6,1)
@@ -58,10 +54,6 @@ MPI_TAIL_PERCENT     ?= auto
 else
 OUTPUT_MODE          ?= split
 endif
-DISCARD_HASH_BYTES   ?= 0
-OUTPUT_SINK          ?= file
-OUTPUT_RMA_ONLY      ?= 0
-CPE_DISCARD_DIGEST   ?= 0
 
 ifeq ($(USE_MPI),1)
 MPI_LINK_VARIANT := multi_static
@@ -96,7 +88,7 @@ endif
 VALID_KSW_U8_MODES    := int32_16 float16_16 float16_32
 VALID_KSW_I16_MODES   := scalar_8 int32_8
 VALID_MPI_INPUT_MODES := static dynamic
-VALID_OUTPUT_MODES   := split single_unordered single_ordered discard
+VALID_OUTPUT_MODES   := split single_unordered single_ordered
 
 ifneq ($(words $(HOST_MPE_THREADS)),1)
 $(error HOST_MPE_THREADS must be 1 or 6)
@@ -106,32 +98,6 @@ $(error HOST_MPE_THREADS must be 1 or 6)
 endif
 ifeq ($(HOST_MPE_THREADS):$(EXEC_MODE),6:single)
 $(error HOST_MPE_THREADS=6 requires EXEC_MODE=cgs or cgs_cross)
-endif
-
-ifneq ($(words $(OUTPUT_SINK)),1)
-$(error OUTPUT_SINK must be file or hash)
-endif
-ifeq ($(filter file hash,$(OUTPUT_SINK)),)
-$(error OUTPUT_SINK must be file or hash)
-endif
-ifeq ($(OUTPUT_SINK),hash)
-ifneq ($(filter discard,$(OUTPUT_MODE))$(filter 1,$(OUTPUT_RMA_ONLY) $(CPE_DISCARD_DIGEST)),)
-$(error OUTPUT_SINK=hash cannot be combined with discard, OUTPUT_RMA_ONLY or CPE_DISCARD_DIGEST)
-endif
-endif
-ifneq ($(words $(OUTPUT_RMA_ONLY)),1)
-$(error OUTPUT_RMA_ONLY must be 0 or 1)
-endif
-ifeq ($(filter $(VALID_BOOLEAN_VALUES),$(OUTPUT_RMA_ONLY)),)
-$(error OUTPUT_RMA_ONLY must be 0 or 1)
-endif
-ifeq ($(OUTPUT_RMA_ONLY),1)
-ifneq ($(USE_MPI),1)
-$(error OUTPUT_RMA_ONLY=1 requires MPI input)
-endif
-ifeq ($(filter $(OUTPUT_MODE),single_unordered single_ordered),)
-$(error OUTPUT_RMA_ONLY=1 requires single-file output)
-endif
 endif
 
 # Fail on retired options instead of silently building an unintended ablation.
@@ -200,12 +166,6 @@ endif
 ifeq ($(filter $(VALID_BOOLEAN_VALUES),$(CPE_KERNEL_OPT)),)
 $(error CPE_KERNEL_OPT must be 0 or 1)
 endif
-ifneq ($(words $(CPE_DISCARD_DIGEST)),1)
-$(error CPE_DISCARD_DIGEST must be 0 or 1)
-endif
-ifeq ($(filter $(VALID_BOOLEAN_VALUES),$(CPE_DISCARD_DIGEST)),)
-$(error CPE_DISCARD_DIGEST must be 0 or 1)
-endif
 ifeq ($(USE_MPI),1)
 ifneq ($(words $(MPI_EXACT_READ_INDEX)),1)
 $(error MPI_EXACT_READ_INDEX must be 0 or 1)
@@ -225,10 +185,10 @@ ifeq ($(filter $(MPI_INPUT_MODE),$(VALID_MPI_INPUT_MODES)),)
 $(error MPI_INPUT_MODE must be one of: $(VALID_MPI_INPUT_MODES))
 endif
 endif
-ifeq ($(shell printf '%s\n' "$(DISCARD_HASH_BYTES)" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]*)$$' && test "$(DISCARD_HASH_BYTES)" -le 2147483647 2>/dev/null && echo 1),)
-$(error DISCARD_HASH_BYTES must be a decimal integer in 0..2147483647, without leading zeros)
+ifneq ($(words $(OUTPUT_MODE)),1)
+$(error OUTPUT_MODE must be one of: $(VALID_OUTPUT_MODES))
 endif
-ifeq ($(filter $(OUTPUT_MODE),$(VALID_OUTPUT_MODES)),)
+ifeq ($(filter $(VALID_OUTPUT_MODES),$(OUTPUT_MODE)),)
 $(error OUTPUT_MODE must be one of: $(VALID_OUTPUT_MODES))
 endif
 ifeq ($(USE_MPI):$(OUTPUT_MODE),0:single_unordered)
@@ -244,14 +204,6 @@ $(error OUTPUT_MODE=single_ordered requires dynamic FASTQ input or GZIP_INPUT=1)
 endif
 endif
 endif
-ifeq ($(CPE_DISCARD_DIGEST):$(OUTPUT_MODE),1:discard)
-ifneq ($(EXEC_MODE):$(CPE_ALLOCATOR):$(USE_MPI),cgs_cross:pool:0)
-$(error CPE_DISCARD_DIGEST=1 requires non-MPI cgs_cross+pool)
-endif
-ifneq ($(DISCARD_HASH_BYTES),0)
-$(error CPE_DISCARD_DIGEST=1 requires DISCARD_HASH_BYTES=0)
-endif
-endif
 
 EXEC_MODE_VALUE_single    := SWBWA_EXEC_SINGLE_CG
 EXEC_MODE_VALUE_cgs       := SWBWA_EXEC_CGS
@@ -265,7 +217,6 @@ MPI_INPUT_MODE_VALUE_dynamic := SWBWA_MPI_INPUT_DYNAMIC
 OUTPUT_MODE_VALUE_split            := SWBWA_OUTPUT_SPLIT
 OUTPUT_MODE_VALUE_single_unordered := SWBWA_OUTPUT_SINGLE_UNORDERED
 OUTPUT_MODE_VALUE_single_ordered   := SWBWA_OUTPUT_SINGLE_ORDERED
-OUTPUT_MODE_VALUE_discard          := SWBWA_OUTPUT_DISCARD
 KSW_U8_MODE_VALUE_int32_16         := SWBWA_KSW_U8_INT32_16
 KSW_U8_MODE_VALUE_float16_16       := SWBWA_KSW_U8_FLOAT16_16
 KSW_U8_MODE_VALUE_float16_32       := SWBWA_KSW_U8_FLOAT16_32
@@ -290,10 +241,6 @@ SWBWA_CPPFLAGS := \
 	-DSWBWA_USE_MPI=$(USE_MPI) \
 	-DSWBWA_ENABLE_CPE_KERNEL_OPT=$(CPE_KERNEL_OPT) \
 	-DSWBWA_CPE_LDM_MODE=$(CPE_LDM_MODE) \
-	-DSWBWA_CPE_DISCARD_DIGEST=$(CPE_DISCARD_DIGEST) \
-	-DSWBWA_DISCARD_HASH_BYTES=$(DISCARD_HASH_BYTES) \
-	-DSWBWA_OUTPUT_RMA_ONLY=$(OUTPUT_RMA_ONLY) \
-	-DSWBWA_OUTPUT_HASH_SINK=$(if $(filter hash,$(OUTPUT_SINK)),1,0) \
 	-DSWBWA_OUTPUT_MODE=$(OUTPUT_MODE_VALUE_$(OUTPUT_MODE))
 
 ifeq ($(USE_MPI),1)
@@ -304,7 +251,7 @@ SWBWA_CPPFLAGS += \
 endif
 
 # Compiler and linker options
-OPTFLAGS  ?= -O2
+OPTFLAGS  ?= -O3
 WARNFLAGS ?= -Wall -Wno-unused-function
 DBGFLAGS  ?= -g
 INCLUDE_DIR := include
@@ -349,7 +296,7 @@ APP_OBJS := $(addprefix $(HOST_DIR)/, \
 	bwashm.o bwase.o bwaseqio.o bwtgap.o bwtaln.o bamlite.o bwape.o \
 	kopen.o pemerge.o maxk.o bwtsw2_core.o bwtsw2_main.o bwtsw2_aux.o \
 	bwt_lite.o bwtsw2_chain.o fastmap.o bwtsw2_pair.o swbwa_mpi.o \
-	swbwa_output.o swbwa_sam_md5.o swbwa_cpe_profile.o swbwa_host_workers.o swbwa_input.o)
+	swbwa_output.o swbwa_cpe_profile.o swbwa_host_workers.o swbwa_input.o)
 ifeq ($(HADA_IO),1)
 APP_OBJS += $(HOST_DIR)/swbwa_io.o
 endif
@@ -404,14 +351,11 @@ endif
 	@echo "USE_MPI=$(USE_MPI)"
 	@echo "CPE_KERNEL_OPT=$(CPE_KERNEL_OPT)"
 	@echo "CPE_LDM_MODE=$(CPE_LDM_MODE)"
-	@echo "CPE_DISCARD_DIGEST=$(CPE_DISCARD_DIGEST)"
+	@echo "OPTFLAGS=$(OPTFLAGS)"
 	@echo "GZIP_INPUT=$(GZIP_INPUT)"
 	@echo "GZIP_OUTPUT=$(GZIP_OUTPUT)"
 	@echo "HADA_IO=$(HADA_IO)"
 	@echo "OUTPUT_MODE=$(OUTPUT_MODE)"
-	@echo "OUTPUT_SINK=$(OUTPUT_SINK)"
-	@echo "OUTPUT_RMA_ONLY=$(OUTPUT_RMA_ONLY)"
-	@echo "DISCARD_HASH_BYTES=$(DISCARD_HASH_BYTES)"
 ifeq ($(USE_MPI),1)
 	@echo "MPI_INPUT_MODE=$(MPI_INPUT_MODE)"
 	@echo "MPI_EXACT_READ_INDEX=$(MPI_EXACT_READ_INDEX)"

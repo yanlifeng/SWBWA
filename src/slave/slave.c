@@ -349,6 +349,16 @@ static int64_t get_next_fastq(char *data_, long long pos_, const long long size_
     return pos0;
 }
 
+static int index_plain_partition(swbwa_cpe_task_t *params, long long begin, long long end)
+{
+    swbwa_fastq_partition_t *p = &params->index_out[_MYID];
+    p->begin[0] = p->begin[1] = begin;
+    p->end[0] = p->end[1] = end;
+    p->plain = 1;
+    p->records = count_fastq_records(params->fastq_buffer[0] + begin, end - begin);
+    return (int)p->records;
+}
+
 static int format_fastq_partition(swbwa_cpe_task_t *params)
 {
     long long input_chunk_size;
@@ -377,6 +387,9 @@ static int format_fastq_partition(swbwa_cpe_task_t *params)
     }
 
     if (params->fastq_size[0] < SWBWA_CPE_COUNT * (1 << 10)) {
+        if (params->index_out)
+            return index_plain_partition(params, _MYID ? params->fastq_size[0] : 0,
+                                         params->fastq_size[0]);
         if (_MYID == 0) {
             return format_seqs(params->fastq_buffer[0], params->fastq_size[0],
                                params->fastq_buffer[1], params->fastq_size[1],
@@ -401,6 +414,9 @@ static int format_fastq_partition(swbwa_cpe_task_t *params)
         input_end = get_next_fastq(params->fastq_buffer[0],
                                    input_end - (1 << 10),
                                    params->fastq_size[0]);
+
+    if (params->index_out)
+        return index_plain_partition(params, input_begin, input_end);
 
     output_chunk_size = (params->formatted_buffer_size + SWBWA_CPE_COUNT - 1) /
                         SWBWA_CPE_COUNT;

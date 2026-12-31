@@ -131,9 +131,9 @@ struct SourceChunk {
 int dynamic_transfer_setting()
 {
     const char *value = std::getenv("SWBWA_GZIP_DYNAMIC_TRANSFER");
-    if (!value || !std::strcmp(value, "staged")) return 0;
+    if (!value || !std::strcmp(value, "local")) return 2;
+    if (!std::strcmp(value, "staged")) return 0;
     if (!std::strcmp(value, "direct")) return 1;
-    if (!std::strcmp(value, "local")) return 2;
     throw std::invalid_argument("SWBWA_GZIP_DYNAMIC_TRANSFER must be staged, direct or local");
 }
 
@@ -700,6 +700,7 @@ void swbwa_mpi_gzip_reader::partitions(const fq::OwnedChunk *buffers,
                 }
             }
         }
+        out[i].plain = 0;
         out[i].first_record = int64_t(previous);
         out[i].records = int64_t(record - previous);
         for (int m = 0; m < mates; ++m) {
@@ -1538,7 +1539,7 @@ extern "C" swbwa_mpi_gzip_reader *swbwa_mpi_gzip_open(const char *path1, const c
         throw std::runtime_error("MPI gzip requires rapid backend");
 #endif
         r->mates = path2 ? 2 : 1; r->workers = workers; r->debug = debug; r->target = batch_bytes;
-        r->transfer_mode = dynamic_transfer_setting();
+        if (r->distributed_dynamic()) r->transfer_mode = dynamic_transfer_setting();
         const int policy = r->direct_source() ? swbwa_tail_setting() : 0;
         if (policy < SWBWA_TAIL_AUTO) throw std::invalid_argument("invalid SWBWA_MPI_TAIL_PERCENT");
         r->auto_tail = policy == SWBWA_TAIL_AUTO;
@@ -1637,7 +1638,8 @@ extern "C" int swbwa_mpi_gzip_report(swbwa_mpi_gzip_reader *r, FILE *file)
         "local_fastq_bytes=%llu remote_fastq_bytes=%llu metadata_contribution_bytes=%llu "
         "get_calls=%llu flush_calls=%llu frontier_chunks=%llu short_windows=%llu "
         "plan_s=%.6f metadata_s=%.6f layout_s=%.6f issue_s=%.6f completion_s=%.6f\n",
-        r->rank, r->transfer_mode == 2 ? "local" : r->transfer_mode == 1 ? "direct" : "staged",
+        r->rank, !r->distributed_dynamic() ? "inactive" :
+            r->transfer_mode == 2 ? "local" : r->transfer_mode == 1 ? "direct" : "staged",
         int(r->direct_source()), U64(r->source_local_bytes), U64(r->source_remote_bytes),
         U64(r->source_metadata_bytes), U64(r->source_gets), U64(r->source_flushes),
         U64(r->source_first_chunks), U64(r->source_short_windows),

@@ -77,7 +77,6 @@
 
 #define SWBWA_OUTPUT_SPLIT             1
 #define SWBWA_OUTPUT_SINGLE_UNORDERED  2
-#define SWBWA_OUTPUT_DISCARD           3
 #define SWBWA_OUTPUT_SINGLE_ORDERED    4
 #define SWBWA_OUTPUT_SINGLE_FILE \
     (SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_UNORDERED || \
@@ -89,7 +88,6 @@
 
 #if SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_SPLIT && \
     SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_SINGLE_UNORDERED && \
-    SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_DISCARD && \
     SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_SINGLE_ORDERED
 #error "invalid SWBWA_OUTPUT_MODE"
 #endif
@@ -100,36 +98,6 @@
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED && \
     SWBWA_MPI_INPUT_MODE != SWBWA_MPI_INPUT_DYNAMIC && !SWBWA_ENABLE_GZIP_INPUT
 #error "single_ordered requires dynamic FASTQ input or online gzip input"
-#endif
-
-/* Profiling only: reserve full output extents, but do not create/write a SAM. */
-#ifndef SWBWA_OUTPUT_RMA_ONLY
-#define SWBWA_OUTPUT_RMA_ONLY 0
-#endif
-#if SWBWA_OUTPUT_RMA_ONLY != 0 && SWBWA_OUTPUT_RMA_ONLY != 1
-#error "SWBWA_OUTPUT_RMA_ONLY must be 0 or 1"
-#endif
-#if SWBWA_OUTPUT_RMA_ONLY && (!SWBWA_USE_MPI || \
-    !SWBWA_OUTPUT_SINGLE_FILE)
-#error "SWBWA_OUTPUT_RMA_ONLY requires MPI single-file output"
-#endif
-
-#ifndef SWBWA_OUTPUT_HASH_SINK
-#define SWBWA_OUTPUT_HASH_SINK 0
-#endif
-#if SWBWA_OUTPUT_HASH_SINK != 0 && SWBWA_OUTPUT_HASH_SINK != 1
-#error "SWBWA_OUTPUT_HASH_SINK must be 0 or 1"
-#endif
-#if SWBWA_OUTPUT_HASH_SINK && (SWBWA_OUTPUT_RMA_ONLY || SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD || SWBWA_CPE_DISCARD_DIGEST)
-#error "Hash output requires the normal SAM packing and write path"
-#endif
-
-/* Zero hashes each complete SAM blob; a positive limit is profiling only. */
-#ifndef SWBWA_DISCARD_HASH_BYTES
-#define SWBWA_DISCARD_HASH_BYTES 0
-#endif
-#if SWBWA_DISCARD_HASH_BYTES < 0
-#error "SWBWA_DISCARD_HASH_BYTES must be non-negative"
 #endif
 
 #define SWBWA_EXEC_SINGLE_CG  1
@@ -166,7 +134,11 @@
 #define SWBWA_CPE_ALLOC_POOL   2
 
 #ifndef SWBWA_CPE_ALLOC_MODE
+#if SWBWA_USE_CROSS_SEGMENT
+#define SWBWA_CPE_ALLOC_MODE SWBWA_CPE_ALLOC_POOL
+#else
 #define SWBWA_CPE_ALLOC_MODE SWBWA_CPE_ALLOC_SYSTEM
+#endif
 #endif
 
 #if SWBWA_CPE_ALLOC_MODE != SWBWA_CPE_ALLOC_SYSTEM && \

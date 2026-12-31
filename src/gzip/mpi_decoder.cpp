@@ -324,7 +324,7 @@ struct swbwa_mpi_decoder {
     uint64_t input_base = 0;
     unsigned gap_repair_limit = 0;
     unsigned grid_width = 0;
-    HistoryMode history_mode = HistoryMode::Serial;
+    HistoryMode history_mode = HistoryMode::Tree;
     std::unique_ptr<unsigned char[]> bytes;
     size_t bytes_size = 0;
     std::vector<std::unique_ptr<uint16_t[]>> symbols;

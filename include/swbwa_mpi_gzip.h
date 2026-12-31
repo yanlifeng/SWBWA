@@ -28,8 +28,8 @@ typedef struct {
  * The reader checks boundaries; the CPE formatter validates all records and
  * PE names using partitions. Fatal errors call MPI_Abort.
  * SWBWA_GZIP_DYNAMIC_TRANSFER selects staged (legacy redistribution), direct
- * (claim then gather fragments from decoder ranks), or local (direct with a
- * locality-matched first frontier). The latter two require PREPARE_AHEAD=0
+ * (claim then gather fragments from decoder ranks), or local (default: direct
+ * with a locality-matched first frontier). The latter two require PREPARE_AHEAD=0
  * and leave the decoder/history strategy unchanged. EARLY_FIRST=1 publishes
  * the first frontier before preparing its dynamically claimed suffix. They
  * are used only with dynamic input and more than one MPI rank.

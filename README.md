@@ -17,12 +17,15 @@ library supporting `MPI_THREAD_MULTIPLE`. The gzip decoder requires C++17.
 ```bash
 git clone https://github.com/yanlifeng/SWBWA.git
 cd SWBWA
-./build.sh 8 EXEC_MODE=cgs_cross CPE_ALLOCATOR=pool
+./build.sh 8
 ```
 
-The first argument sets the number of build jobs. The two options select
-node-wide BigShare execution and per-CPE memory pools. Omitting them
-selects a single core group instead.
+The optional first argument sets the number of build jobs (default: 8).
+The default build uses `-O3`, node-wide BigShare (`EXEC_MODE=cgs_cross`),
+six MPEs and a two-level per-CPE allocator (`CPE_ALLOCATOR=pool`,
+`CPE_LDM_MODE=3`). Use `make print-config` to inspect build settings.
+For a single core group, build with `./build.sh 8 EXEC_MODE=single`
+and use `./run.sh single`.
 
 Use `build.sh` for the complete two-pass build. It determines the CPE
 memory layout and generates the relocation files. Run from a directory
@@ -63,6 +66,9 @@ the encoding independently: `.gz` produces standard gzip; otherwise SWBWA
 writes plain SAM. The ordered writer emits alignment records without a SAM
 header. Input order is not coordinate order.
 
+To check a compressed result against a plain reference, compare the
+decompressed SAM records in the same order.
+
 ### Align reads on multiple nodes
 
 Request one rank per node and all six core groups per rank. The executable,
@@ -74,6 +80,21 @@ bsub -I -b -q "${QUEUE:-q_share}" -N 4 -np 1 -cgsp 64 -mpecg 6 \
   -share_size 2000 -xmalloc -cross_size 42000 -cache_size 128 -priv_size 16 \
   ./SWBWA mem -o aligned.sam.gz ref.fa R1.fq.gz R2.fq.gz
 ```
+
+By default, MPI gzip decoding propagates DEFLATE history with a prefix
+tree (`SWBWA_GZIP_PARALLEL_HISTORY=2`). With multiple ranks and dynamic
+scheduling, `SWBWA_GZIP_DYNAMIC_TRANSFER=local` favors resident data for
+the first round of claims in each window. Consumers fetch remote fragments
+directly from decoder ranks. Later claims follow global chunk order.
+
+Two independent runtime options control pipeline overlap. Set them on all
+ranks before launching a job:
+
+* `SWBWA_GZIP_CPE_DISPATCH=hybrid` lets the reader use available MPEs
+  when alignment occupies the CPEs. By default the processor dispatches
+  codec work.
+* `SWBWA_GZIP_PREFIX_AHEAD=1` enables asynchronous offset reservation
+  for prepared, ordered gzip output. It is off by default.
 
 ## Common alignment options
 
@@ -87,6 +108,35 @@ bsub -I -b -q "${QUEUE:-q_share}" -N 4 -np 1 -cgsp 64 -mpecg 6 \
 When comparing paired-end alignments, use the same library parameters.
 With automatic insert-size estimation, distributed gzip and plain input
 can produce different batch boundaries and therefore different estimates.
+The default MPI build uses exact read ordinals. For plain single-end reads
+or pairs with `-I`, the global dynamic scheduler probes only chunk boundaries
+at startup. CPEs count records in buffered R1 slices during input and reuse
+the same slices for formatting. Each chunk publishes its ending ordinal for
+the next chunk, regardless of which rank claimed it. Static input and
+independent ticket queues retain the distributed R1 pre-scan. Inferred insert
+sizes require batch boundaries based on both mates. The gzip reader counts
+records during decoding.
+
+On a six-MPE node the online paired-end POSIX reader uses four helpers,
+two per input, leaving the dispatch MPE free of blocking reads. Set
+`SWBWA_INPUT_READERS` to override the reader count (`0` for serial fread,
+`1` to `6` for positioned reads, up to the configured MPE count).
+
+Use `[SWBWA alignment] wall_s` for elapsed time. It starts after the reference
+index is ready, before the first FASTQ probe, and includes input setup, the
+pipeline, output validation and file close. It excludes rank reports and MPI
+finalization. MPI reports the longest complete interval across ranks, not a
+sum of phase maxima. `plain_setup_max_s` is part of `setup_max_s`; the older
+pipeline timer excludes setup and finalization. With `-v 4`, the dynamic
+plain reader reports either boundary probes (`boundaries_s`) or a pre-scan
+(`index_s`). Stage 1 includes the CPE count and ordinal handoff on the CPE
+owner thread. These can overlap the reader's next I/O, so its accumulated
+work time is not a critical-path duration.
+
+With `HOST_MALLOC_STATS=1`, the allocator reports tracked heap demand,
+not RSS. Where available, `VmHWM` and `VmRSS` report peak and current
+resident memory **per process**. The sum of per-process peaks is not a
+measurement of simultaneous peak node memory.
 
 ## License and acknowledgments
 

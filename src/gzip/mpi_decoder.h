@@ -53,7 +53,7 @@ typedef struct {
     uint64_t initial_batch_jobs, max_discover_jobs, max_resolve_jobs;
     uint64_t known_tail_jobs, repaired_tail_jobs;
     uint64_t parallel_history_epochs, serial_history_epochs, tree_history_epochs;
-    uint64_t history_mode;
+    uint64_t history_mode; /* 0: serial, 1: allgather, 2: prefix tree (default). */
     /* Accounted conservative scratch peak, including the H1 trace cache.
      * Tree payload/messages count point-to-point sends, excluding final Bcast;
      * summary bytes count locally constructed summaries, not MPI wire traffic. */

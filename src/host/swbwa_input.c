@@ -94,16 +94,27 @@ static void read_slices(void *opaque, int worker, int workers)
         task->errors[worker] = EINVAL;
         return;
     }
+    int paired_lanes = 0;
+#if SWBWA_USE_MPI && !SWBWA_ENABLE_HADA
+    if (task->input_count == 2 && task->readers > 1 &&
+        task->readers < workers && !(task->readers & 1)) {
+        /* Leave the dispatch MPE out of blocking I/O. Each helper reads one
+         * contiguous span of one mate, directly into the final buffer. */
+        worker -= workers - task->readers;
+        if (worker < 0) return;
+        paired_lanes = task->readers / 2;
+    }
+#endif
     if (worker >= task->readers) return;
     result = &task->results[worker];
     if (task->profile) swbwa_input_usage_sample(&before);
-    /* Spread the first wave of paired reads across both files. Each worker
-     * still owns the same slices, and max_input refers to the actual mate. */
-    for (pass = 0; pass < task->input_count; ++pass) {
+    int lanes = paired_lanes ? paired_lanes : task->readers;
+    int lane = paired_lanes ? worker / 2 : worker;
+    for (pass = 0; pass < (paired_lanes ? 1 : task->input_count); ++pass) {
         int input = SWBWA_USE_MPI && (worker & 1) ? task->input_count - 1 - pass : pass;
         const swbwa_input_slice_t *slice = &task->inputs[input];
-        size_t pos = slice_boundary(slice, worker, task->readers);
-        size_t end = slice_boundary(slice, worker + 1, task->readers);
+        size_t pos = slice_boundary(slice, lane, lanes);
+        size_t end = slice_boundary(slice, lane + 1, lanes);
         while (pos < end) {
             size_t length = end - pos > INT_MAX ? INT_MAX : end - pos;
             int64_t offset = slice->offset + (int64_t)pos;

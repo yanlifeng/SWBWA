@@ -8,7 +8,7 @@
 
 int swbwa_output_open(const char *path, int debug_enabled);
 /* Plain files only. The producer owns the ring until the blocking write returns. */
-#if !SWBWA_USE_MPI && SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_DISCARD
+#if !SWBWA_USE_MPI
 int swbwa_output_open_ring(const char *path, int debug_enabled, int writers);
 int swbwa_output_write_ring(const char *data, size_t bytes);
 #endif
@@ -34,8 +34,8 @@ int swbwa_output_publish_prepared_chunk(int64_t id, int reads, void *handle);
 /* Writer-only. Consumes a non-NULL handle on success and after write failure;
  * an announced handle rejected before prefix consumption remains owned and the
  * pipeline must abort (a published extent cannot be cancelled). NULL falls back
- * to write_chunk. SAM is no longer needed for prepared real output, but RMA-only
- * validation still borrows seqs/lengths. Preserve FIFO chunk order. */
+ * to write_chunk. Prepared gzip batches no longer need the SAM buffers.
+ * Preserve FIFO chunk order. */
 int swbwa_output_write_prepared_chunk(int64_t id, int64_t start, int64_t end,
                                       const bseq1_t *seqs, const int *sam_lengths,
                                       int reads, int paired, void *handle);
@@ -60,12 +60,6 @@ int swbwa_output_ordered_progress_batch(void);
 int swbwa_output_ordered_finish(int64_t chunks);
 /* Reader-only: publish the zero-length prefix for an aligned empty chunk. */
 int swbwa_output_ordered_skip(int64_t id);
-#endif
-
-#if SWBWA_OUTPUT_RMA_ONLY
-int swbwa_output_begin_chunk(int64_t id, int64_t start, int64_t end,
-                             int reads, int paired);
-int swbwa_output_end_chunk(void);
 #endif
 
 #endif /* SWBWA_OUTPUT_H */

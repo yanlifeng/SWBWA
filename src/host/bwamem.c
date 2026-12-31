@@ -47,7 +47,6 @@
 #include "ksort.h"
 #include "utils.h"
 #include "swbwa_config.h"
-#include "swbwa_discard_digest.h"
 #include "swbwa_cpe.h"
 #include "swbwa_pe_batch.h"
 #if SWBWA_ENABLE_CODEC
@@ -2009,7 +2008,7 @@ static long swbwa_cross_entry(const swbwa_cross_runtime_t *runtime,
 }
 
 
-#if SWBWA_HOST_MPE_THREADS > 1 && !SWBWA_CPE_DISCARD_DIGEST_ACTIVE
+#if SWBWA_HOST_MPE_THREADS > 1
 typedef struct {
     bseq1_t *seqs;
     const int *lengths;
@@ -2362,6 +2361,37 @@ void swbwa_codec_runtime_report(FILE *stream)
 }
 #endif
 
+/* Count R1 once in the same slices that the formatter will consume. */
+int64_t swbwa_index_plain_block(char *r1, long long size, swbwa_fastq_partition_t *parts)
+{
+    int64_t records = 0;
+#if SWBWA_ENABLE_CODEC
+    swbwa_cpe_runtime_lock();
+#endif
+    swbwa_cpe_task_t *p = swbwa_shared_params_locked();
+    p->fastq_buffer[0] = r1;
+    p->fastq_size[0] = size;
+    p->fastq_size[1] = 0;
+    p->fastq_partitions = NULL;
+    p->index_out = parts;
+#if SWBWA_USE_CROSS_SEGMENT
+    swbwa_cross_runtime_init(&swbwa_shared_cross_runtime, p);
+    swbwa_cross_run(swbwa_cross_entry(&swbwa_shared_cross_runtime,
+                                      (void*)slave_cpe_format_pre_cross));
+#else
+    swbwa_cpe_run_with_mpi_progress((void*)slave_cpe_format_pre, p, SWBWA_CPE_PROGRESS_FORMAT);
+#endif
+    p->index_out = NULL;
+#if SWBWA_ENABLE_CODEC
+    swbwa_cpe_runtime_unlock();
+#endif
+    for (int i = 0; i < SWBWA_CPE_COUNT; ++i) {
+        parts[i].first_record = records;
+        records += parts[i].records;
+    }
+    return records;
+}
+
 /* Format a physical input once, before the exact PE batch is known. The
  * caller holds onto the fields, not the raw FASTQ, until its last consumer. */
 void swbwa_format_pe_block(swbwa_pe_block_t *block, char *r1, char *r2, long long size)
@@ -2593,14 +2623,7 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
     size_t now_f_block_pos = 0;
     const size_t slack = w.packed_sam ? 0 : SWBWA_SAM_RECORD_SLACK_BYTES;
     char* f_sam_block = sam_blocks_static[(batch_number - 1) % SWBWA_PIPELINE_BUFFER_COUNT];
-#if SWBWA_CPE_DISCARD_DIGEST_ACTIVE
-    int discard_hash = swbwa_output_discard_hash_active();
-    if (discard_hash < 0)
-        err_fatal(__func__, "discard output is not initialized");
-    if (n < 0 || (size_t)n > SWBWA_CPE_FORMAT_BUFFER_BYTES / SWBWA_DIGEST_RECORD_BYTES)
-        err_fatal(__func__, "discard digests exceed the per-batch buffer");
-#endif
-#if SWBWA_HOST_MPE_THREADS > 1 && !SWBWA_CPE_DISCARD_DIGEST_ACTIVE
+#if SWBWA_HOST_MPE_THREADS > 1
     {
         sam_layout_t task = {0};
         task.seqs = w.seqs;
@@ -2624,14 +2647,9 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
             err_fatal(__func__, "negative SAM record length");
         if ((size_t)para->sam_lengths[i] + slack > SWBWA_CPE_FORMAT_BUFFER_BYTES - now_f_block_pos)
             err_fatal(__func__, "SAM output exceeds the per-batch buffer");
-#if SWBWA_CPE_DISCARD_DIGEST_ACTIVE
-        w.seqs[i].sam = f_sam_block + (size_t)i * SWBWA_DIGEST_RECORD_BYTES;
-        swbwa_digest_prepare(w.seqs[i].sam, (uint64_t)para->sam_lengths[i], discard_hash);
-#else
         w.seqs[i].sam = f_sam_block + now_f_block_pos;
 #if !SWBWA_HOST_PREP_CPE_TERMINATORS
         if (slack) w.seqs[i].sam[para->sam_lengths[i]] = '\0';
-#endif
 #endif
         now_f_block_pos += (size_t)para->sam_lengths[i] + slack;
     }

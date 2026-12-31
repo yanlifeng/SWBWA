@@ -8,6 +8,7 @@
 typedef struct {
     int64_t begin[2], end[2];
     int64_t first_record, records;
+    int plain;  /* Equal byte ranges; keep the plain parser's mate-name rules. */
 } swbwa_fastq_partition_t;
 
 typedef struct {

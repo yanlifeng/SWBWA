@@ -249,18 +249,19 @@ static void swbwa_host_malloc_stats_print_body(void)
     fprintf(stderr, "  MPI rank: %06d / %06d\n",
             swbwa_mpi_rank(), swbwa_mpi_size());
 #endif
-    fprintf(stderr,
-            "  Process memory\n");
+    fprintf(stderr, "  Process memory (/proc/self/status, per rank)\n");
     if (memory.available) {
         print_bytes("peak virtual memory (VmPeak)", memory.vm_peak_kib << 10);
         print_bytes("current virtual memory (VmSize)", memory.vm_size_kib << 10);
-        print_bytes("peak resident memory (VmHWM)", memory.vm_hwm_kib << 10);
-        print_bytes("current resident memory (VmRSS)", memory.vm_rss_kib << 10);
+        if (memory.vm_hwm_kib)
+            print_bytes("peak resident memory (VmHWM)", memory.vm_hwm_kib << 10);
+        if (memory.vm_rss_kib)
+            print_bytes("current resident memory (VmRSS)", memory.vm_rss_kib << 10);
     } else {
-        fprintf(stderr, "    /proc/self/status is unavailable\n");
+        fprintf(stderr, "    resident memory statistics unavailable\n");
     }
 
-    fprintf(stderr, "\n  Wrapped allocation requests\n");
+    fprintf(stderr, "\n  Wrapped allocation requests (tracked heap demand, not RSS)\n");
     fprintf(stderr, "    %-42s %10llu\n", "malloc calls", host_malloc_stats.malloc_calls);
     fprintf(stderr, "    %-42s %10llu\n", "calloc calls", host_malloc_stats.calloc_calls);
     fprintf(stderr, "    %-42s %10llu\n", "realloc calls", host_malloc_stats.realloc_calls);

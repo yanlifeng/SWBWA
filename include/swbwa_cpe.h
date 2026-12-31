@@ -50,6 +50,7 @@ typedef struct {
     char *formatted_buffer[2];
     long long fastq_size[2];
     const swbwa_fastq_partition_t *fastq_partitions;
+    swbwa_fastq_partition_t *index_out;
     long long formatted_buffer_size;
     long formatted_read_counts[SWBWA_CPE_COUNT];
     int64_t *pe_base_counts;

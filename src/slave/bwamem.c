@@ -45,7 +45,6 @@
 #include "ksort.h"
 #include "utils.h"
 #include "swbwa_config.h"
-#include "swbwa_discard_digest.h"
 
 #include <slave.h>
 #include <crts.h>
@@ -1766,7 +1765,7 @@ static int parse_fastq_record_legacy(char *input, long long input_size,
 
     line_length = next_fastq_line(input, input_size, input_position, &line);
     if (line_length < 0) return 0;
-    if (line_length == 0) {
+    if (line_length == 0 || line[0] != '@') {
         swbwa_cpe_fail(SWBWA_CPE_ERR_FASTQ_TRUNCATED,
                        (long)*input_position, (long)input_size, 0);
     }
@@ -1804,7 +1803,7 @@ truncated_record:
     return 0;
 }
 
-static int count_fastq_records(char *input, long long input_size)
+int count_fastq_records(char *input, long long input_size)
 {
     long long line_count = 0;
 
@@ -1884,7 +1883,7 @@ int format_seqs(char *buffer, long long buffer_size, char *buffer2,
     long long tmp_buffer_pos2 = 0;
     int local_read_index = 0;
     int64_t bases = 0;
-    const int checked = partition != NULL || base_count != NULL;
+    const int checked = (partition && !partition->plain) || base_count != NULL;
     bseq1_t seq;
     bseq1_t seq2;
 
@@ -1914,7 +1913,7 @@ int format_seqs(char *buffer, long long buffer_size, char *buffer2,
                            local_read_index);
         }
 
-        if (partition && is_paired && strcmp(seq.name, seq2.name) != 0) {
+        if (partition && !partition->plain && is_paired && strcmp(seq.name, seq2.name) != 0) {
             swbwa_cpe_fail(SWBWA_CPE_ERR_FASTQ_COUNT_MISMATCH,
                            (long)first_read_index + local_read_index, -1, -1);
         }
@@ -2038,24 +2037,16 @@ void worker12_fast(void *data, int l_pos, int r_pos, int tid, int *sam_lens, cha
     if (!(w->opt->flag&MEM_F_PE)) {
         for(int sid = l_pos; sid < r_pos; sid++) {
             int i = sid;
-#if SWBWA_CPE_DISCARD_DIGEST_ACTIVE
-            swbwa_digest_finish(w->seqs[i].sam, cpe_sams[i], (size_t)sam_lens[i]);
-#else
             memcpy(w->seqs[i].sam, cpe_sams[i], sam_lens[i] * sizeof(char));
             if (!w->packed_sam) w->seqs[i].sam[sam_lens[i]] = '\0';
-#endif
             if(cpe_sams[i]) free(cpe_sams[i]);
         }
     } else {
         for(int sid = l_pos; sid < r_pos; sid++) {
             int i = sid;
             for(int id = 0; id < 2; id++) {
-#if SWBWA_CPE_DISCARD_DIGEST_ACTIVE
-                swbwa_digest_finish(w->seqs[i<<1|id].sam, cpe_sams[i<<1|id], (size_t)sam_lens[i<<1|id]);
-#else
                 memcpy(w->seqs[i<<1|id].sam, cpe_sams[i<<1|id], sam_lens[i<<1|id] * sizeof(char));
                 if (!w->packed_sam) w->seqs[i<<1|id].sam[sam_lens[i<<1|id]] = '\0';
-#endif
                 if(cpe_sams[i<<1|id]) free(cpe_sams[i<<1|id]);
             }
         }

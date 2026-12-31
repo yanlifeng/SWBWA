@@ -62,6 +62,8 @@ int64_t swbwa_mpi_fastq_scheduler_micro_chunk_bytes(void);
 int64_t swbwa_mpi_fastq_scheduler_fine_chunk_bytes(void);
 int swbwa_mpi_fastq_scheduler_fine_tail_waves(void);
 int swbwa_mpi_fastq_scheduler_next(swbwa_fastq_range_t *range);
+int swbwa_mpi_fastq_online_index(void);
+int64_t swbwa_mpi_fastq_publish_count(int64_t chunk, int64_t records);
 void swbwa_mpi_fastq_scheduler_record_stage2(int64_t chunk_id,
                                              int64_t records,
                                              double seconds);

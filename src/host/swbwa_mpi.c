@@ -346,6 +346,9 @@ typedef struct {
     int opened;
     int next_queue;
     int global_tickets;
+    int online_index;
+    int64_t *prefix;
+    MPI_Win prefix_window;
     int exhausted;
     int tail_percent;
     int fine_tail_waves;
@@ -676,86 +679,107 @@ static int64_t pair_batch_index(const char *r1, const char *r2, int64_t target,
     return count - 1;
 }
 
-static int scan_fastq_record_offsets(
-    FILE *file, const char *path, const int64_t *boundaries,
-    int64_t boundary_count, int64_t *record_offsets)
+/* Balance bytes, not chunk counts: the scheduler may split its head and tail. */
+static int index_cut(const int64_t *edges, int chunks, int rank)
 {
-    swbwa_fastq_record_buffer_t buffer = {0};
-    int64_t next_boundary = 0;
-    int64_t record_count = 0;
-    int64_t file_end = 0;
-    int status = -1;
-
-    if (file == NULL || path == NULL || boundaries == NULL ||
-        record_offsets == NULL || boundary_count <= 0) {
-        errno = EINVAL;
-        return -1;
+    int lo = 0, hi = chunks;
+    int64_t size = edges[chunks];
+    int64_t target = size / mpi_size * rank + size % mpi_size * rank / mpi_size;
+    if (rank == mpi_size) return chunks;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (edges[mid] < target) lo = mid + 1;
+        else hi = mid;
     }
-    for (int64_t i = 0; i < boundary_count; ++i) {
-        if (boundaries[i] < 0 ||
-            (i > 0 && boundaries[i] < boundaries[i - 1])) {
-            errno = EINVAL;
-            return -1;
+    return lo;
+}
+
+/* Walk a record-aligned stripe once. Snap all interior cuts to the next
+ * header without seeking per chunk or calling ftello/getline per record. */
+static int scan_index_stripe(FILE *file, int64_t pos, int64_t end, int64_t file_size,
+                             int64_t *edges, int64_t *counts, int first, int last)
+{
+    const size_t capacity = 2u << 20;
+    char *block;
+    int next = first + 1, line = 0, status = -1;
+    int64_t records = 0, length = 0, trailing_cr = 0, bases = 0;
+
+    while (next <= last && edges[next] <= pos)
+        edges[next++] = pos;
+    if (pos == end) return next == last + 1 ? 0 : -1;
+    if (fseeko(file, (off_t)pos, SEEK_SET) != 0) return -1;
+    block = malloc(capacity);
+    if (!block) return -1;
+    while (pos < end) {
+        size_t want = end - pos < (int64_t)capacity ? (size_t)(end - pos) : capacity;
+        if (fread(block, 1, want, file) != want) goto done;
+        const char *p = block, *limit = block + want;
+        while (p < limit) {
+            if (!length && ((line == 0 && *p != '@') || (line == 2 && *p != '+')))
+                goto done;
+            const char *nl = memchr(p, '\n', limit - p);
+            const char *stop = nl ? nl : limit;
+            const char *trim = stop;
+            while (trim > p && trim[-1] == '\r') --trim;
+            trailing_cr = (trim == p ? trailing_cr : 0) + (stop - trim);
+            length += stop - p;
+            pos += stop - p + (nl != NULL);
+            p = nl ? nl + 1 : limit;
+            if (!nl && pos != file_size) break;
+            if (line == 1) bases = length - trailing_cr;
+            if (line == 3 && bases != length - trailing_cr) goto done;
+            length = trailing_cr = 0;
+            line = (line + 1) % 4;
+            if (line != 0) continue;
+
+            ++records;
+            while (next <= last && edges[next] <= pos) {
+                edges[next] = pos;
+                counts[next++] = records;
+                records = 0;
+            }
         }
     }
-    if (fseeko(file, 0, SEEK_SET) != 0) {
-        fprintf(stderr,
-                "[E::MPI input] cannot rewind '%s' for exact indexing: %s\n",
-                path, strerror(errno));
-        goto done;
-    }
-
-    while (next_boundary < boundary_count &&
-           boundaries[next_boundary] == 0) {
-        record_offsets[next_boundary++] = 0;
-    }
-
-    for (;;) {
-        int64_t record_start, record_end, sequence_bases;
-        int result;
-
-        result = read_fastq_record(file, path, &buffer, &record_start,
-                                   &record_end, &sequence_bases);
-        if (result < 0) goto done;
-        if (result == 0) break;
-        (void)sequence_bases;
-
-        if (next_boundary < boundary_count &&
-            boundaries[next_boundary] < record_start) {
-            fprintf(stderr,
-                    "[E::MPI input] byte %" PRId64
-                    " is not a FASTQ record boundary in '%s'\n",
-                    boundaries[next_boundary], path);
-            goto done;
-        }
-        while (next_boundary < boundary_count &&
-               boundaries[next_boundary] == record_start) {
-            record_offsets[next_boundary++] = record_count;
-        }
-        if (record_count == INT64_MAX) {
-            errno = EOVERFLOW;
-            goto done;
-        }
-        ++record_count;
-        file_end = record_end;
-    }
-
-    while (next_boundary < boundary_count &&
-           boundaries[next_boundary] == file_end) {
-        record_offsets[next_boundary++] = record_count;
-    }
-    if (next_boundary != boundary_count) {
-        fprintf(stderr,
-                "[E::MPI input] exact-index boundary %" PRId64
-                " lies beyond parsed FASTQ data in '%s'\n",
-                boundaries[next_boundary], path);
-        goto done;
-    }
-    status = 0;
-
+    if (line == 0 && !length && !records && next == last + 1) status = 0;
 done:
-    fastq_record_buffer_destroy(&buffer);
+    free(block);
     return status;
+}
+
+static int distributed_record_offsets(FILE *file, const char *path,
+                                      int64_t *edges, int chunks, int64_t *offsets)
+{
+    const int first = index_cut(edges, chunks, mpi_rank);
+    const int last = index_cut(edges, chunks, mpi_rank + 1);
+    const int64_t size = edges[chunks];
+    int failed = 0, any_failed;
+    memset(offsets, 0, (size_t)(chunks + 1) * sizeof(*offsets));
+    if (first < last && size) {
+        int64_t begin = file ? find_fastq_boundary(file, edges[first], size) : -1;
+        int64_t end = file ? find_fastq_boundary(file, edges[last], size) : -1;
+        if (begin < 0 || end < begin ||
+            scan_index_stripe(file, begin, end, size, edges, offsets, first, last) != 0) {
+            fprintf(stderr, "[E::MPI input rank %d] cannot index FASTQ '%s' in bytes "
+                    "[%" PRId64 ", %" PRId64 ")\n", mpi_rank, path, begin, end);
+            failed = 1;
+        }
+    }
+    /* Only the owner contributes each right edge and its chunk's record count.
+     * Even an empty stripe or a local read error must reach the collective. */
+    if (MPI_Allreduce(&failed, &any_failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD) != MPI_SUCCESS ||
+        any_failed) return -1;
+    memset(edges, 0, (size_t)(first + 1) * sizeof(*edges));
+    memset(edges + last + 1, 0, (size_t)(chunks - last) * sizeof(*edges));
+    if (MPI_Allreduce(MPI_IN_PLACE, edges, chunks + 1, MPI_INT64_T, MPI_MAX,
+                      MPI_COMM_WORLD) != MPI_SUCCESS ||
+        MPI_Allreduce(MPI_IN_PLACE, offsets, chunks + 1, MPI_INT64_T, MPI_SUM,
+                      MPI_COMM_WORLD) != MPI_SUCCESS)
+        return -1;
+    for (int i = 1; i <= chunks; ++i) {
+        if (edges[i] < edges[i - 1]) return -1;
+        offsets[i] += offsets[i - 1];
+    }
+    return edges[chunks] == size ? 0 : -1;
 }
 
 #endif
@@ -1112,8 +1136,8 @@ int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
 
         if (status == 0) {
             boundaries = calloc((size_t)mpi_size + 1, sizeof(*boundaries));
-            file = fopen(read1_path, "rb");
-            if (boundaries == NULL || file == NULL) {
+            if (!exact) file = fopen(read1_path, "rb");
+            if (boundaries == NULL || (!exact && file == NULL)) {
                 fprintf(stderr, "[E::MPI input] cannot prepare FASTQ boundaries: %s\n",
                         strerror(errno));
                 status = -1;
@@ -1126,7 +1150,7 @@ int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
             for (i = 1; i < mpi_size; ++i) {
                 int64_t nominal = (file_size / mpi_size) * i +
                                   (file_size % mpi_size) * i / mpi_size;
-                boundaries[i] = find_fastq_boundary(file, nominal, file_size);
+                boundaries[i] = exact ? nominal : find_fastq_boundary(file, nominal, file_size);
                 if (boundaries[i] < 0) {
                     fprintf(stderr,
                             "[E::MPI input] cannot locate FASTQ boundary near byte %" PRId64 "\n",
@@ -1137,15 +1161,6 @@ int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
                 if (boundaries[i] < boundaries[i - 1])
                     boundaries[i] = boundaries[i - 1];
             }
-        }
-        if (status == 0 && exact) {
-            record_offsets = calloc((size_t)mpi_size + 1,
-                                    sizeof(*record_offsets));
-            if (record_offsets == NULL ||
-                scan_fastq_record_offsets(
-                    file, read1_path, boundaries, mpi_size + 1,
-                    record_offsets) != 0)
-                status = -1;
         }
         if (file != NULL) fclose(file);
     }
@@ -1160,15 +1175,17 @@ int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
     if (mpi_rank != 0) {
         boundaries = malloc(((size_t)mpi_size + 1) * sizeof(*boundaries));
         if (boundaries == NULL) swbwa_mpi_abort("cannot allocate FASTQ boundary table");
-        if (exact) {
-            record_offsets = malloc(((size_t)mpi_size + 1) * sizeof(*record_offsets));
-            if (record_offsets == NULL)
-                swbwa_mpi_abort("cannot allocate FASTQ record-offset table");
-        }
     }
-    MPI_Bcast(boundaries, mpi_size + 1, MPI_INT64_T, 0, MPI_COMM_WORLD);
-    if (exact && MPI_Bcast(record_offsets, mpi_size + 1, MPI_INT64_T, 0,
-                  MPI_COMM_WORLD) != MPI_SUCCESS) {
+    if (MPI_Bcast(boundaries, mpi_size + 1, MPI_INT64_T, 0, MPI_COMM_WORLD) != MPI_SUCCESS)
+        status = -1;
+    if (status == 0 && exact) {
+        FILE *file = fopen(read1_path, "rb");
+        record_offsets = malloc(((size_t)mpi_size + 1) * sizeof(*record_offsets));
+        if (!record_offsets) swbwa_mpi_abort("cannot allocate FASTQ record-offset table");
+        status = distributed_record_offsets(file, read1_path, boundaries, mpi_size, record_offsets);
+        if (file) fclose(file);
+    }
+    if (status != 0) {
         free(boundaries);
         free(record_offsets);
         return -1;
@@ -1297,7 +1314,6 @@ static int build_exact_chunk_index(void)
     int value_count;
     int local_status;
     int global_status = 0;
-    int root_status = 0;
 
     if (chunk_scheduler.chunk_count >= INT_MAX) {
         errno = EOVERFLOW;
@@ -1307,44 +1323,45 @@ static int build_exact_chunk_index(void)
     chunk_scheduler.chunk_boundaries = calloc(
         (size_t)value_count,
         sizeof(*chunk_scheduler.chunk_boundaries));
-    chunk_scheduler.record_offsets = calloc(
-        (size_t)value_count,
-        sizeof(*chunk_scheduler.record_offsets));
-    local_status = chunk_scheduler.chunk_boundaries == NULL ||
-                   chunk_scheduler.record_offsets == NULL;
+    if (!chunk_scheduler.global_tickets)
+        chunk_scheduler.record_offsets = calloc((size_t)value_count, sizeof(int64_t));
+    local_status = !chunk_scheduler.chunk_boundaries ||
+                   (!chunk_scheduler.global_tickets && !chunk_scheduler.record_offsets);
     if (MPI_Allreduce(&local_status, &global_status, 1, MPI_INT, MPI_MAX,
                       MPI_COMM_WORLD) != MPI_SUCCESS || global_status != 0)
         return -1;
 
-    if (mpi_rank == 0 && chunk_scheduler.chunk_count > 0) {
-        for (int index = 0; index < value_count; ++index) {
-            chunk_scheduler.chunk_boundaries[index] = find_fastq_boundary(
-                chunk_scheduler.boundary_file,
-                chunk_nominal_offset(index),
-                chunk_scheduler.file_size);
-            if (chunk_scheduler.chunk_boundaries[index] < 0 ||
-                (index > 0 &&
-                 chunk_scheduler.chunk_boundaries[index] <
-                     chunk_scheduler.chunk_boundaries[index - 1])) {
-                root_status = -1;
-                break;
-            }
+    /* FIFO tickets guarantee that every predecessor has already been claimed.
+     * Probe record boundaries only. Collapse empty slices so every prefix slot
+     * has exactly one producer, even when a record spans multiple cuts. */
+    if (chunk_scheduler.global_tickets) {
+        int64_t *edges = chunk_scheduler.chunk_boundaries;
+        for (int64_t i = mpi_rank; i < value_count; i += mpi_size) {
+            edges[i] = find_fastq_boundary(chunk_scheduler.boundary_file,
+                                           chunk_nominal_offset(i), chunk_scheduler.file_size);
+            if (edges[i] < 0) local_status = 1;
         }
-        if (root_status == 0 &&
-            scan_fastq_record_offsets(
-                chunk_scheduler.boundary_file, chunk_scheduler.read1_path,
-                chunk_scheduler.chunk_boundaries, value_count,
-                chunk_scheduler.record_offsets) != 0)
-            root_status = -1;
+        if (MPI_Allreduce(&local_status, &global_status, 1, MPI_INT, MPI_MAX,
+                          MPI_COMM_WORLD) != MPI_SUCCESS || global_status ||
+            MPI_Allreduce(MPI_IN_PLACE, edges, value_count, MPI_INT64_T, MPI_MAX,
+                          MPI_COMM_WORLD) != MPI_SUCCESS)
+            return -1;
+        int n = 0;
+        for (int i = 1; i < value_count; ++i) {
+            if (edges[i] < edges[n]) return -1;
+            if (edges[i] > edges[n]) edges[++n] = edges[i];
+        }
+        chunk_scheduler.chunk_count = n;
+        chunk_scheduler.online_index = 1;
+        return 0;
     }
-    if (MPI_Bcast(&root_status, 1, MPI_INT, 0, MPI_COMM_WORLD) != MPI_SUCCESS ||
-        root_status != 0)
-        return -1;
-    if (MPI_Bcast(chunk_scheduler.chunk_boundaries, value_count, MPI_INT64_T,
-                  0, MPI_COMM_WORLD) != MPI_SUCCESS)
-        return -1;
-    return MPI_Bcast(chunk_scheduler.record_offsets, value_count, MPI_INT64_T,
-                     0, MPI_COMM_WORLD) == MPI_SUCCESS ? 0 : -1;
+    /* Independent ticket queues can claim predecessors out of order. */
+    for (int i = 0; i < value_count; ++i)
+        chunk_scheduler.chunk_boundaries[i] = chunk_nominal_offset(i);
+    return distributed_record_offsets(chunk_scheduler.boundary_file,
+                                      chunk_scheduler.read1_path,
+                                      chunk_scheduler.chunk_boundaries, value_count - 1,
+                                      chunk_scheduler.record_offsets);
 }
 
 int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
@@ -1596,7 +1613,15 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
     }
 
     if (!chunk_scheduler.chunk_boundaries && (SWBWA_MPI_EXACT_READ_INDEX || !read2_path)) {
+        const double index_start = scheduler_debug_now();
         if (build_exact_chunk_index() != 0) goto fail;
+        if (chunk_scheduler.debug_enabled && chunk_scheduler.online_index)
+            fprintf(stderr, "[MPI online index rank %06d] chunks=%" PRId64 " boundaries_s=%.6f\n",
+                    mpi_rank, chunk_scheduler.chunk_count, scheduler_debug_now() - index_start);
+        else if (chunk_scheduler.debug_enabled)
+            fprintf(stderr, "[MPI exact index rank %06d] records=%" PRId64 " index_s=%.6f\n",
+                    mpi_rank, chunk_scheduler.record_offsets[chunk_scheduler.chunk_count],
+                    scheduler_debug_now() - index_start);
         if (chunk_scheduler.boundary_file != NULL) {
             fclose(chunk_scheduler.boundary_file);
             chunk_scheduler.boundary_file = NULL;
@@ -1628,6 +1653,17 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
                 scheduler_debug_now() - start;
     }
 
+    if (chunk_scheduler.online_index) {
+        size_t slots = mpi_rank == 0 ? (size_t)chunk_scheduler.chunk_count + 1 : 0;
+        chunk_scheduler.prefix = slots ? calloc(slots, sizeof(int64_t)) : NULL;
+        if (slots && !chunk_scheduler.prefix)
+            swbwa_mpi_abort("cannot allocate FASTQ prefix slots");
+        if (mpi_size > 1 &&
+            (MPI_Win_create(chunk_scheduler.prefix, slots * sizeof(int64_t), sizeof(int64_t),
+                            MPI_INFO_NULL, MPI_COMM_WORLD, &chunk_scheduler.prefix_window) != MPI_SUCCESS ||
+             MPI_Win_lock_all(0, chunk_scheduler.prefix_window) != MPI_SUCCESS))
+            swbwa_mpi_abort("cannot open FASTQ prefix window");
+    }
     memset(assigned_range, 0, sizeof(*assigned_range));
     assigned_range->chunk_id = -1;
     assigned_range->file_size = chunk_scheduler.file_size;
@@ -1651,6 +1687,41 @@ fail:
     free(chunk_scheduler.chunk_debug);
     memset(&chunk_scheduler, 0, sizeof(chunk_scheduler));
     return -1;
+}
+
+int swbwa_mpi_fastq_online_index(void)
+{
+    return chunk_scheduler.opened && chunk_scheduler.online_index;
+}
+
+/* One immutable end ordinal per nonempty chunk. Never use fetch-add here:
+ * the order in which reads finish need not match the file order. */
+int64_t swbwa_mpi_fastq_publish_count(int64_t chunk, int64_t records)
+{
+    int64_t first = 0, end;
+    if (!swbwa_mpi_fastq_online_index() || records <= 0 ||
+        chunk < 0 || chunk >= chunk_scheduler.chunk_count)
+        swbwa_mpi_abort("invalid online FASTQ count");
+    const MPI_Win win = chunk_scheduler.prefix_window;
+    if (mpi_size == 1) {
+        first = chunk_scheduler.prefix[chunk];
+        if (chunk && !first) swbwa_mpi_abort("missing local FASTQ prefix");
+    } else if (chunk) {
+        do {
+            if (MPI_Fetch_and_op(NULL, &first, MPI_INT64_T, 0, chunk, MPI_NO_OP, win) != MPI_SUCCESS ||
+                MPI_Win_flush(0, win) != MPI_SUCCESS)
+                swbwa_mpi_abort("cannot read FASTQ prefix");
+            if (!first) mpi_progress_pause();
+        } while (!first);
+    }
+    if (first < 0 || first > INT64_MAX - records) swbwa_mpi_abort("FASTQ ordinal overflow");
+    end = first + records;
+    if (mpi_size == 1)
+        chunk_scheduler.prefix[chunk + 1] = end;
+    else if (MPI_Accumulate(&end, 1, MPI_INT64_T, 0, chunk + 1, 1, MPI_INT64_T,
+                            MPI_REPLACE, win) != MPI_SUCCESS || MPI_Win_flush(0, win) != MPI_SUCCESS)
+        swbwa_mpi_abort("cannot publish FASTQ prefix");
+    return first;
 }
 
 int64_t swbwa_mpi_fastq_scheduler_chunk_bytes(void)
@@ -2030,6 +2101,15 @@ void swbwa_mpi_fastq_scheduler_finish(void)
             scheduler_debug_now() - start;
 
     start = scheduler_debug_now();
+    if (chunk_scheduler.online_index) {
+        if (mpi_size > 1 &&
+            (MPI_Win_unlock_all(chunk_scheduler.prefix_window) != MPI_SUCCESS ||
+             MPI_Win_free(&chunk_scheduler.prefix_window) != MPI_SUCCESS))
+            swbwa_mpi_abort("cannot release FASTQ prefix window");
+        free(chunk_scheduler.prefix);
+        chunk_scheduler.prefix = NULL;
+        chunk_scheduler.online_index = 0;
+    }
     if (MPI_Win_free(&chunk_scheduler.ticket_window) != MPI_SUCCESS)
         swbwa_mpi_abort("failed to release FASTQ ticket window");
     if (chunk_scheduler.debug_enabled)

@@ -38,13 +38,14 @@ build_swbwa()
     make -j "$jobs" "$@"
 }
 
-jobs=${1:-8}
-if [[ "$jobs" =~ ^[0-9]+$ ]]; then
+jobs=8
+if [[ ${1-} =~ ^[0-9]+$ ]]; then
+    jobs=$1
     shift
-else
-    jobs=8
 fi
 
+# Validate the requested build before replacing an existing layout or binary.
+make -s "$@" print-config
 write_layout_header 123 123 123 123
 build_swbwa "$jobs" "$@"
 

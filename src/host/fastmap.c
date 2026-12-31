@@ -37,6 +37,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <errno.h>
+#include <time.h>
 #include <stdarg.h>
 #include "swbwa_config.h"
 #include "bwa.h"
@@ -54,7 +55,6 @@
 #include "swbwa_pipeline.h"
 #include "swbwa_input.h"
 #include "swbwa_io.h"
-#include "swbwa_discard_digest.h"
 #include "swbwa_cpe_profile.h"
 #include "malloc_wrap.h"
 #if SWBWA_ENABLE_CODEC
@@ -64,8 +64,10 @@
 #include "swbwa_gzip.h"
 #if SWBWA_USE_MPI
 #include "swbwa_mpi_gzip.h"
-#include <mpi.h>
 #endif
+#endif
+#if SWBWA_USE_MPI
+#include <mpi.h>
 #endif
 
 #include <athread.h>
@@ -158,6 +160,9 @@ typedef struct {
 
 /* Stage 1 has exactly one producer, even in the threaded pipeline. */
 static stage1_timing_t stage1_timing;
+/* The CPE owner finishes the input stage while the reader prefetches the next
+ * batch. Keep its counters separate until both threads have joined. */
+static double index_count_s, index_prefix_s;
 static int input_readers;
 static int timing_hada_input;
 #if SWBWA_ENABLE_GZIP_INPUT
@@ -226,7 +231,13 @@ static void print_timing_report_body(void)
             "\n"
             "  Pipeline\n");
     print_timing_line("total - complete three-stage pipeline", t_tot, 4);
-    print_timing_line("stage 1 - allocate and read raw FASTQ blocks", t_step1, 4);
+    print_timing_line("stage 1 - allocate and read raw FASTQ blocks",
+                      t_step1 + index_count_s + index_prefix_s, 4);
+    if (index_count_s || index_prefix_s) {
+        print_timing_line("reader work (can overlap index tail)", t_step1, 6);
+        print_timing_line("CPE partition and count R1", index_count_s, 6);
+        print_timing_line("exact ordinal handoff incl. wait", index_prefix_s, 6);
+    }
     print_timing_line("stage 2 - align reads and generate SAM records", t_step2, 4);
 #if SWBWA_ENABLE_CODEC
     print_timing_line("included: wait for shared CPE codec/runtime",
@@ -768,12 +779,13 @@ static void *process(void *shared, int step, void *_data)
 		aux->input_position[0] = aux->input_position[1] = chunk.start;
 		aux->input_end[0] = aux->input_end[1] = chunk.end;
 		ret->chunk_id = chunk.chunk_id;
-		{
+		if (!swbwa_mpi_fastq_online_index()) {
 			int index_scale = aux->is_paired ? 2 : 1;
 			int64_t read_index = chunk.record_count ? chunk.first_record : chunk.start;
-			if (read_index > INT64_MAX / index_scale)
+			if (read_index > INT64_MAX / index_scale - chunk.record_count)
 				swbwa_pipeline_fatal(__func__, "FASTQ read index overflow");
 			ret->n_processed = read_index * index_scale;
+			ret->expected_records = chunk.record_count;
 		}
 		block_capacity = chunk.end - chunk.start;
 #else
@@ -866,6 +878,26 @@ static void *process(void *shared, int step, void *_data)
 		t_step1 += GetTime() - t0;
 		return ret;
 	} else if (step == 1) {
+#if SWBWA_USE_MPI && SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC
+		/* Finish stage 1 on the CPE owner, without blocking the I/O thread
+		 * on a busy alignment kernel. Reuse both cuts and counts in format. */
+		if (swbwa_mpi_fastq_online_index()) {
+			double start = GetTime();
+			data->fastq_partitions = calloc(SWBWA_CPE_COUNT, sizeof(*data->fastq_partitions));
+			if (!data->fastq_partitions)
+				swbwa_pipeline_fatal(__func__, "cannot allocate FASTQ partitions");
+			data->expected_records = swbwa_index_plain_block(
+				data->fastq_buffer[0], data->fastq_size[0], data->fastq_partitions);
+			double counted = GetTime();
+			int64_t first = swbwa_mpi_fastq_publish_count(data->chunk_id, data->expected_records);
+			int scale = aux->is_paired ? 2 : 1;
+			if (first > INT64_MAX / scale - data->expected_records)
+				swbwa_pipeline_fatal(__func__, "FASTQ read index overflow");
+			data->n_processed = first * scale;
+			index_count_s += counted - start;
+			index_prefix_s += GetTime() - counted;
+		}
+#endif
 	        double t0 = GetTime();
 		const mem_opt_t *opt = aux->opt;
 		const bwaidx_t *idx = aux->idx;
@@ -904,15 +936,14 @@ static void *process(void *shared, int step, void *_data)
                 release_formatted_pe(data->pe_input, aux->formatted_tail);
                 data->pe_input = NULL;
             }
-			if (aux->pair_bases && data->expected_records && data->n_seqs != 2 * data->expected_records)
+			if (data->expected_records &&
+			    data->n_seqs != data->expected_records * (aux->is_paired ? 2 : 1))
 				swbwa_pipeline_fatal(__func__, "formatter changed the FASTQ record count");
 			free(data->fastq_partitions);
 			data->fastq_partitions = NULL;
 		}
 #if SWBWA_ENABLE_GZIP_INPUT && SWBWA_USE_MPI
 		if (aux->mpi_gzip_reader != NULL) {
-			if (data->n_seqs != data->expected_records * (aux->is_paired ? 2 : 1))
-				swbwa_mpi_abort("MPI gzip formatter changed the decoded record count");
 			double elapsed = GetTime() - t0;
 			t_step2 += elapsed;
 			if (bwa_verbose >= 4)
@@ -953,17 +984,8 @@ static void *process(void *shared, int step, void *_data)
             return NULL;
         }
 #endif
-#if SWBWA_CPE_DISCARD_DIGEST_ACTIVE
-		for (int i = 0; i < data->n_seqs; ++i) {
-			if (data->seqs[i].sam) {
-                if (swbwa_output_write_digest(data->seqs[i].sam) != 0)
-                    swbwa_pipeline_fatal(__func__, "failed to write SAM output: %s",
-                              strerror(errno));
-            }
-		}
-#else
         int status;
-#if !SWBWA_USE_MPI && SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_DISCARD
+#if !SWBWA_USE_MPI
         if (aux->sam_writers) {
             const char *ring = data->n_seqs ? data->seqs[0].sam : NULL;
             status = swbwa_output_write_ring(ring, data->packed_bytes);
@@ -982,7 +1004,6 @@ static void *process(void *shared, int step, void *_data)
         }
         if (status)
             swbwa_pipeline_fatal(__func__, "failed to write output chunk: %s", strerror(errno));
-#endif
 		t_step3_1 += GetTime() - write_start;
 #if SWBWA_ENABLE_GZIP_INPUT && SWBWA_USE_MPI
         if (aux->mpi_gzip_reader != NULL &&
@@ -1270,6 +1291,14 @@ static const char *hada_path(char *buffer, const char *path)
 }
 #endif
 
+static double alignment_now(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        swbwa_pipeline_fatal(__func__, "cannot read monotonic clock");
+    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
 int main_mem(int argc, char *argv[])
 {
     enum { OPT_HADA = 256, OPT_WRITERS };
@@ -1289,7 +1318,7 @@ int main_mem(int argc, char *argv[])
     int gzip_input = 0;
     const char *gzip_backend = NULL;
 #endif
-#if SWBWA_USE_MPI || SWBWA_OUTPUT_RMA_ONLY
+#if SWBWA_USE_MPI
     int saved_report_stderr = -1;
 #endif
 	int64_t fastq_bytes_per_cg = SWBWA_DEFAULT_FASTQ_BYTES_PER_CG;
@@ -1314,7 +1343,7 @@ int main_mem(int argc, char *argv[])
 			swbwa_pipeline_fatal(__func__, "--hadafs requires HADA_IO=1 USE_MPI=0");
 #endif
 		} else if (c == OPT_WRITERS) {
-			if (SWBWA_USE_MPI || SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_DISCARD ||
+			if (SWBWA_USE_MPI ||
 			    optarg[0] < '1' || optarg[0] > '0' + SWBWA_HOST_MPE_THREADS || optarg[1])
 				swbwa_pipeline_fatal(__func__, "--sam-writers requires non-MPI file output and 1..%d writers", SWBWA_HOST_MPE_THREADS);
 			aux.sam_writers = optarg[0] - '0';
@@ -1478,7 +1507,7 @@ int main_mem(int argc, char *argv[])
 #if SWBWA_ENABLE_HADA
 		fprintf(stderr, "       --hadafs GROUP   use HADA for absolute index, FASTQ and -o paths\n");
 #endif
-#if !SWBWA_USE_MPI && SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_DISCARD
+#if !SWBWA_USE_MPI
 		fprintf(stderr, "       --sam-writers N  write plain SAM directly from the ring with 1..%d writers\n", SWBWA_HOST_MPE_THREADS);
 #endif
 		fprintf(stderr, "       -j            treat ALT contigs as part of the primary assembly (i.e. ignore <idxbase>.alt file)\n");
@@ -1570,6 +1599,27 @@ int main_mem(int argc, char *argv[])
 	    swbwa_io_hada_path(read2_path) || swbwa_io_hada_path(output_path))
 		swbwa_pipeline_fatal(__func__, "hada: paths require HADA_IO=1 USE_MPI=0");
 #endif
+	swbwa_runtime_init();
+
+	aux.idx = swbwa_io_hada_path(index_path) ? NULL : bwa_idx_load_from_shm(index_path);
+	if (aux.idx == 0) {
+		if ((aux.idx = bwa_idx_load(index_path, BWA_IDX_ALL)) == 0) {
+#if SWBWA_USE_MPI
+			swbwa_pipeline_fatal(__func__, "failed to load SWBWA index '%s'", index_path);
+#endif
+			return 1; // FIXME: memory leak
+		}
+	} else if (bwa_verbose >= 3)
+		fprintf(stderr, "[M::%s] load the SWBWA index from shared memory\n", __func__);
+	if (ignore_alt)
+		for (i = 0; i < aux.idx->bns->n_seqs; ++i)
+			aux.idx->bns->anns[i].is_alt = 0;
+
+    /* Exclude reference loading, but include the very first FASTQ probe. */
+    if (swbwa_mpi_barrier() != 0)
+        swbwa_pipeline_fatal(__func__, "failed to synchronize after index loading");
+    const double alignment_start = alignment_now();
+    double plain_setup_s = 0;
 	timing_hada_input = swbwa_io_hada_path(read1_path) || swbwa_io_hada_path(read2_path);
 
 #if SWBWA_ENABLE_GZIP_INPUT
@@ -1619,6 +1669,7 @@ int main_mem(int argc, char *argv[])
 	if (!gzip_input) {
 #endif
 
+    const double plain_start = alignment_now();
 	aux.input_position[0] = aux.input_position[1] = 0;
 	aux.input_end[0] = aux.input_end[1] = INT64_MAX;
 #if SWBWA_USE_MPI
@@ -1650,7 +1701,8 @@ int main_mem(int argc, char *argv[])
 			        swbwa_mpi_fastq_scheduler_fine_tail_waves(),
 			        (long long)assigned_range.file_size,
 			        swbwa_mpi_fastq_scheduler_ticket_mode(),
-			        assigned_range.record_count ? "exact" : "byte_offset",
+			        swbwa_mpi_fastq_online_index() ? "online_exact" :
+			            (assigned_range.record_count ? "exact" : "byte_offset"),
 			        (long long)aux.pair_bases);
 	}
 #else
@@ -1693,26 +1745,11 @@ int main_mem(int argc, char *argv[])
 		aux.input_end[0] = aux.input_end[1] = file_size;
 	}
 #endif
+    plain_setup_s = alignment_now() - plain_start;
 
 #if SWBWA_ENABLE_GZIP_INPUT
 	}
 #endif
-
-	swbwa_runtime_init();
-
-	aux.idx = swbwa_io_hada_path(index_path) ? NULL : bwa_idx_load_from_shm(index_path);
-	if (aux.idx == 0) {
-		if ((aux.idx = bwa_idx_load(index_path, BWA_IDX_ALL)) == 0) {
-#if SWBWA_USE_MPI
-			swbwa_pipeline_fatal(__func__, "failed to load SWBWA index '%s'", index_path);
-#endif
-			return 1; // FIXME: memory leak
-		}
-	} else if (bwa_verbose >= 3)
-		fprintf(stderr, "[M::%s] load the SWBWA index from shared memory\n", __func__);
-	if (ignore_alt)
-		for (i = 0; i < aux.idx->bns->n_seqs; ++i)
-			aux.idx->bns->anns[i].is_alt = 0;
 
 #if SWBWA_ENABLE_GZIP_INPUT
 	if (!gzip_input)
@@ -1741,7 +1778,7 @@ int main_mem(int argc, char *argv[])
 	int output_status = gzip_input
 	    ? swbwa_output_open_online(output_path, bwa_verbose >= 4)
 	    : swbwa_output_open(output_path, bwa_verbose >= 4);
-#elif !SWBWA_USE_MPI && SWBWA_OUTPUT_MODE != SWBWA_OUTPUT_DISCARD
+#elif !SWBWA_USE_MPI
 	int output_status = aux.sam_writers
 	    ? swbwa_output_open_ring(output_path, bwa_verbose >= 4, aux.sam_writers)
 	    : swbwa_output_open(output_path, bwa_verbose >= 4);
@@ -1762,6 +1799,10 @@ int main_mem(int argc, char *argv[])
 	{
 		const char *value = getenv("SWBWA_INPUT_READERS");
 		input_readers = swbwa_input_reader_count(value);
+#if SWBWA_USE_MPI && SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC && !SWBWA_ENABLE_HADA
+		if (!value && aux.is_paired && input_readers == 6 && swbwa_mpi_fastq_online_index())
+			input_readers = 4;
+#endif
 		if (input_readers < 0)
 			swbwa_pipeline_fatal(__func__, "SWBWA_INPUT_READERS must be 0..%d (0=fread)",
 			          SWBWA_HOST_MPE_THREADS);
@@ -1815,7 +1856,7 @@ int main_mem(int argc, char *argv[])
 		swbwa_pipeline_fatal(__func__, "failed to start MPI progress thread: %s",
 		          strerror(errno));
 #endif
-	double t0 = GetTime();
+    const double t0 = alignment_now();
 	void *(*pipeline_step)(void *, int, void *) = process;
 #if !SWBWA_USE_MPI || SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_STATIC
 	if (aux.pair_bases) pipeline_step = process_pair_batch;
@@ -1832,7 +1873,7 @@ int main_mem(int argc, char *argv[])
     if (no_mt_io) kt_pipeline_single(1, pipeline_step, &aux, 3);
     else kt_pipeline_queue(3, pipeline_step, &aux, 3);
     /* Stage 3 has flushed; exclude rank-ordered reports and MPI teardown. */
-    const double pipeline_end = GetTime();
+    const double pipeline_end = alignment_now();
     t_tot += pipeline_end - t0;
 #if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
     swbwa_mpi_progress_pipeline_done();
@@ -1848,14 +1889,14 @@ int main_mem(int argc, char *argv[])
             swbwa_mpi_abort("failed to finalize gzip ordered chunk count");
 #endif
         /* The decoder owns the metrics until close. Defer log I/O, not close. */
-        double snapshot_start = GetTime();
+        double snapshot_start = alignment_now();
         FILE *snapshot = open_memstream(&reader_report, &reader_report_size);
         if (!snapshot)
             swbwa_mpi_abort("failed to buffer MPI gzip input metrics");
         int report_rc = swbwa_mpi_gzip_report(aux.mpi_gzip_reader, snapshot);
         if (fclose(snapshot) != 0 || report_rc != 0)
             swbwa_mpi_abort("failed to report MPI gzip input metrics");
-        snapshot_s = GetTime() - snapshot_start;
+        snapshot_s = alignment_now() - snapshot_start;
         swbwa_mpi_gzip_close(aux.mpi_gzip_reader);
         aux.mpi_gzip_reader = NULL;
     }
@@ -1872,25 +1913,45 @@ int main_mem(int argc, char *argv[])
 #if !SWBWA_ENABLE_GZIP_INPUT
     const double snapshot_s = 0;
 #endif
-    const double workers_end = GetTime();
+    const double workers_end = alignment_now();
 #if SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC
 #if SWBWA_ENABLE_GZIP_INPUT
     if (!gzip_input)
 #endif
         swbwa_mpi_fastq_scheduler_finish();
 #endif
-    const double input_end = GetTime();
+#endif
+    if (file1_ptr) err_fclose(file1_ptr);
+    if (file2_ptr) err_fclose(file2_ptr);
+#if SWBWA_USE_MPI
+    const double input_end = alignment_now();
+#endif
     if (swbwa_output_finish() != 0)
         swbwa_pipeline_fatal(__func__, "failed to finish SAM output: %s", strerror(errno));
-    const double output_end = GetTime();
+    if (swbwa_io_shutdown() != 0)
+        swbwa_pipeline_fatal(__func__, "failed to close I/O backend: %s", strerror(errno));
+#if SWBWA_USE_MPI
+    const double output_end = alignment_now();
 #if SWBWA_MPI_INPUT_MODE == SWBWA_MPI_INPUT_DYNAMIC || SWBWA_OUTPUT_SINGLE_FILE
     if (swbwa_mpi_progress_thread_stop() != 0)
         swbwa_pipeline_fatal(__func__, "MPI progress thread failed: %s", strerror(errno));
 #endif
-    /* Stop before opening rank logs. Reduce elapsed times per rank, not phase maxima. */
-    const double finish_end = GetTime();
 #endif
-#if SWBWA_USE_MPI || SWBWA_OUTPUT_RMA_ONLY
+    /* Each rank measures the whole interval before any reports. The slowest
+     * rank can differ by phase, so never sum the phase maxima. */
+    const double finish_end = alignment_now();
+    double elapsed[] = {finish_end - alignment_start, t0 - alignment_start,
+                        plain_setup_s, pipeline_end - t0, finish_end - pipeline_end};
+#if SWBWA_USE_MPI
+    if (MPI_Reduce(swbwa_mpi_is_root() ? MPI_IN_PLACE : elapsed, elapsed, 5,
+                   MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD) != MPI_SUCCESS)
+        swbwa_mpi_abort("cannot reduce alignment times");
+#endif
+    if (swbwa_mpi_is_root())
+        fprintf(stderr, "[SWBWA alignment] ranks=%d wall_s=%.6f setup_max_s=%.6f"
+                " plain_setup_max_s=%.6f pipeline_max_s=%.6f finish_max_s=%.6f\n",
+                swbwa_mpi_size(), elapsed[0], elapsed[1], elapsed[2], elapsed[3], elapsed[4]);
+#if SWBWA_USE_MPI
     {
         const char *prefix = getenv("SWBWA_RANK_REPORT_PREFIX");
         if (prefix != NULL && *prefix != '\0') {
@@ -1916,9 +1977,9 @@ int main_mem(int argc, char *argv[])
     }
 #endif
 #if SWBWA_USE_MPI
-    const double log_open_end = GetTime();
+    const double log_open_end = alignment_now();
     const int private_logs = swbwa_mpi_reports_begin(saved_report_stderr >= 0);
-    const double log_ready = GetTime();
+    const double log_ready = alignment_now();
 #if SWBWA_ENABLE_GZIP_INPUT
     if (reader_report) {
         if (fwrite(reader_report, 1, reader_report_size, stderr) != reader_report_size)
@@ -1950,12 +2011,12 @@ int main_mem(int argc, char *argv[])
 #endif
 #endif
 #if SWBWA_USE_MPI
-    const double input_report_end = GetTime();
+    const double input_report_end = alignment_now();
 #endif
     if (swbwa_output_close() != 0)
         swbwa_pipeline_fatal(__func__, "failed to close SAM output: %s", strerror(errno));
 #if SWBWA_USE_MPI
-    const double output_report_end = GetTime();
+    const double output_report_end = alignment_now();
 #endif
 
 	swbwa_mpi_progress_thread_report();
@@ -1969,7 +2030,7 @@ int main_mem(int argc, char *argv[])
 #if SWBWA_USE_MPI
     swbwa_mpi_reports_end();
     if (bwa_verbose >= 4) {
-        const double report_end = GetTime();
+        const double report_end = alignment_now();
         fprintf(stderr, "[SWBWA finalization rank %06d/%06d] pipeline_s=%.6f mandatory_s=%.6f"
                 " combined_s=%.6f decoder_workers_s=%.6f scheduler_s=%.6f output_s=%.6f"
                 " progress_stop_s=%.6f snapshot_s=%.6f private_logs=%d log_open_s=%.6f"
@@ -1984,7 +2045,7 @@ int main_mem(int argc, char *argv[])
                 report_end - output_report_end, report_end - finish_end + snapshot_s);
     }
 #endif
-#if SWBWA_USE_MPI || SWBWA_OUTPUT_RMA_ONLY
+#if SWBWA_USE_MPI
     if (saved_report_stderr >= 0) {
         if (fflush(stderr) != 0)
             swbwa_pipeline_fatal(__func__, "failed to flush stderr: %s", strerror(errno));
@@ -1997,12 +2058,6 @@ int main_mem(int argc, char *argv[])
 	free(hdr_line);
 	free(opt);
 	bwa_idx_destroy(aux.idx);
-    if (file1_ptr) err_fclose(file1_ptr);
-	if (aux.is_paired) {
-        if (file2_ptr) err_fclose(file2_ptr);
-	}
-	if (swbwa_io_shutdown() != 0)
-		swbwa_pipeline_fatal(__func__, "failed to close I/O backend: %s", strerror(errno));
 	return 0;
 }
 

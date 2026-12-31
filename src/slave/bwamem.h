@@ -136,6 +136,7 @@ typedef struct { // This struct is only used for the convenience of API.
 extern "C" {
 #endif
 
+    int count_fastq_records(char *input, long long input_size);
     int format_seqs(char* buffer, long long buffer_size, char* buffer2, long long buffer_size2, char* tmp_buffer, char* tmp_buffer2, long long tmp_buffer_size, void* data, const swbwa_fastq_partition_t *partition, int64_t *base_count);
     void worker1_pre_fast(void *data, int i, int tid, mem_alnreg_v* cpe_regs);
     void worker1_fast(void *data, int i, int tid, mem_alnreg_v* cpe_regs);

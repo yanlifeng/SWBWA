@@ -7,10 +7,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#if SWBWA_USE_MPI
-#error "HADA I/O currently supports non-MPI plain input/output only"
-#endif
-
 enum { IO_HANDLES = 32, IO_LANES = 6, IO_FD_BASE = 0x40000000 };
 typedef struct {
     hadafs_file_t stream, lanes[IO_LANES];

@@ -58,6 +58,7 @@
 #include "swbwa_cpe_layout.h"
 #include "swbwa_cross_layout.h"
 #include "swbwa_mpi.h"
+#include "swbwa_output.h"
 #include "swbwa_runtime.h"
 #include "swbwa_cpe_profile.h"
 #include "swbwa_host_prep.h"
@@ -2436,7 +2437,7 @@ void swbwa_format_pe_block(swbwa_pe_block_t *block, char *r1, char *r2, long lon
 
 void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntseq_t *bns, const uint8_t *pac, int64_t n_processed, int *n2, bseq1_t **seqs2,
                              char* block_buffer, char* block_buffer2, long long block_size, long long block_size2, const mem_pestat_t *pes0,
-                             int **sam_lengths_out, const swbwa_fastq_partition_t *partitions, size_t *packed_bytes_out,
+                             int **sam_lengths_out, const swbwa_fastq_partition_t *partitions, swbwa_sam_ring_t *ring,
                              const swbwa_pe_block_t *formatted)
 {
     int n = SWBWA_MAX_READS_PER_BATCH;
@@ -2453,7 +2454,7 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
     para = swbwa_shared_params_locked();
     ctime = cputime(); rtime = realtime();
     worker_init(&w, opt, bwt, bns, pac, n_processed, n, NULL, NULL);
-    w.packed_sam = packed_bytes_out != NULL;
+    w.packed_sam = ring != NULL;
     w.seqs = checked_malloc_array(n, sizeof(*w.seqs), "formatted reads");
 
     long nn = (opt->flag&MEM_F_PE)? n>>1 : n;
@@ -2655,7 +2656,12 @@ void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntse
         now_f_block_pos += (size_t)para->sam_lengths[i] + slack;
     }
 #endif
-    if (packed_bytes_out) *packed_bytes_out = now_f_block_pos;
+    if (ring) {
+        ring->data = f_sam_block;
+        ring->bytes = now_f_block_pos;
+        if (swbwa_output_publish_ring(ring) != 0)
+            err_fatal(__func__, "failed to publish SAM extent: %s", strerror(errno));
+    }
     /* The next batch may reuse para->sam_lengths while stage 3 is still writing. */
     if (sam_lengths_out != NULL) {
         *sam_lengths_out = NULL;

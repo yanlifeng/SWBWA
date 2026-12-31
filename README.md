@@ -98,11 +98,25 @@ Two gzip optimizations are enabled by default. Apply overrides on all ranks:
   Set it to `0` for synchronous reservations. Disabling output preparation
   (`SWBWA_GZIP_PREPARE_OUTPUT=0`) also disables advance reservations.
 
+### Plain SAM on HadaFS
+
+On Sunway systems with the HadaFS client SDK, build with
+`bash build.sh 8 HADA_IO=1`. Add `--hadafs GROUP` to `SWBWA mem` and
+use absolute HadaFS paths for the existing index, FASTQ files and output.
+HadaFS supports plain files only in this build. MPI supports split files,
+one unordered file, or one input-ordered file (dynamic scheduling).
+
+Each rank writes directly from the SAM ring using one writer per configured
+MPE by default on HadaFS. For a shared output file, the rank reserves one
+extent per chunk before splitting it among the writers. On a POSIX file
+system this path is opt-in: use `--sam-writers 6` for the node-wide build.
+
 ## Common alignment options
 
 | Option | Meaning |
 | --- | --- |
 | `-o FILE` | Output path, required for MPI. |
+| `--sam-writers N` | Write plain SAM directly with 1 to `HOST_MPE_THREADS` writers per rank. |
 | `-I mean,sd,max,min` | Specify the paired-end insert-size distribution instead of estimating it per batch. |
 | `-R STR` | Set the read group for aligned records. |
 | `-v INT` | Set verbosity. Use `4` for detailed timing. |

@@ -6,12 +6,18 @@
 #include "swbwa_config.h"
 #include "bwa.h"
 
-int swbwa_output_open(const char *path, int debug_enabled);
-/* Plain files only. The producer owns the ring until the blocking write returns. */
-#if !SWBWA_USE_MPI
-int swbwa_output_open_ring(const char *path, int debug_enabled, int writers);
-int swbwa_output_write_ring(const char *data, size_t bytes);
-#endif
+/* Online inputs supply their final chunk count at EOF. A nonzero writer
+ * count selects direct output of contiguous, non-NUL-terminated SAM. */
+int swbwa_output_open(const char *path, int debug_enabled, int online, int writers);
+/* Owned by the pipeline batch. Only the length and ID may be published
+ * before CPE generation; the bytes stay live until the write returns. */
+typedef struct swbwa_sam_ring {
+    int64_t id;
+    const char *data;
+    size_t bytes;
+} swbwa_sam_ring_t;
+int swbwa_output_publish_ring(swbwa_sam_ring_t *ring);
+int swbwa_output_write_ring(swbwa_sam_ring_t *ring);
 int swbwa_output_write(const void *data, size_t length);
 /* One chunk owns one contiguous extent; single_ordered follows input IDs. */
 int swbwa_output_write_chunk(int64_t id, int64_t start, int64_t end,
@@ -52,11 +58,10 @@ int swbwa_output_close(void);
 const char *swbwa_output_name(void);
 
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
-/* Online inputs publish monotonic chunk IDs without a preliminary count scan.
- * Finish is local, after validated input EOF and after the writer has drained. */
-int swbwa_output_open_online(const char *path, int debug_enabled);
 /* Snapshot at progress-thread startup, before the pipeline can drain. */
 int swbwa_output_ordered_progress_batch(void);
+/* Online inputs publish monotonic chunk IDs without a preliminary count scan.
+ * Finish is local, after validated input EOF and after the writer has drained. */
 int swbwa_output_ordered_finish(int64_t chunks);
 /* Reader-only: publish the zero-length prefix for an aligned empty chunk. */
 int swbwa_output_ordered_skip(int64_t id);

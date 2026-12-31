@@ -400,7 +400,7 @@ typedef struct ktp_data {
 	int n_seqs;
 	bseq1_t *seqs;
 	int *sam_lengths;
-	size_t packed_bytes;
+	swbwa_sam_ring_t ring;
 	int64_t chunk_id;
 	int64_t n_processed;
 	int64_t expected_records;
@@ -925,13 +925,14 @@ static void *process(void *shared, int step, void *_data)
 		} else {
             int **output_lengths = NULL;
 #if SWBWA_USE_MPI && SWBWA_OUTPUT_SINGLE_FILE
-            output_lengths = &data->sam_lengths;
+            if (!aux->sam_writers) output_lengths = &data->sam_lengths;
 #endif
+            data->ring.id = data->chunk_id;
 			mem_process_seqs_merge2(opt, idx->bwt, idx->bns, idx->pac, n_processed,
 			                        &data->n_seqs, &data->seqs, data->fastq_buffer[0],
 			                        data->fastq_buffer[1], data->fastq_size[0], data->fastq_size[1],
 			                        aux->pes, output_lengths, data->fastq_partitions,
-			                        aux->sam_writers ? &data->packed_bytes : NULL, data->pe_input);
+			                        aux->sam_writers ? &data->ring : NULL, data->pe_input);
             if (data->pe_input) {
                 release_formatted_pe(data->pe_input, aux->formatted_tail);
                 data->pe_input = NULL;
@@ -985,13 +986,9 @@ static void *process(void *shared, int step, void *_data)
         }
 #endif
         int status;
-#if !SWBWA_USE_MPI
         if (aux->sam_writers) {
-            const char *ring = data->n_seqs ? data->seqs[0].sam : NULL;
-            status = swbwa_output_write_ring(ring, data->packed_bytes);
-        } else
-#endif
-        {
+            status = swbwa_output_write_ring(&data->ring);
+        } else {
 #if SWBWA_ENABLE_GZIP_OUTPUT
             status = swbwa_output_write_prepared_chunk(data->chunk_id, data->chunk_start,
                         data->chunk_end, data->seqs, data->sam_lengths, data->n_seqs,
@@ -1314,8 +1311,8 @@ int main_mem(int argc, char *argv[])
 #endif
 	mem_opt_t *opt, opt0;
     int i, c, ignore_alt = 0, no_mt_io = 0;
-#if SWBWA_ENABLE_GZIP_INPUT
     int gzip_input = 0;
+#if SWBWA_ENABLE_GZIP_INPUT
     const char *gzip_backend = NULL;
 #endif
 #if SWBWA_USE_MPI
@@ -1340,12 +1337,11 @@ int main_mem(int argc, char *argv[])
 #if SWBWA_ENABLE_HADA
 			hada_group = optarg;
 #else
-			swbwa_pipeline_fatal(__func__, "--hadafs requires HADA_IO=1 USE_MPI=0");
+			swbwa_pipeline_fatal(__func__, "--hadafs requires HADA_IO=1");
 #endif
 		} else if (c == OPT_WRITERS) {
-			if (SWBWA_USE_MPI ||
-			    optarg[0] < '1' || optarg[0] > '0' + SWBWA_HOST_MPE_THREADS || optarg[1])
-				swbwa_pipeline_fatal(__func__, "--sam-writers requires non-MPI file output and 1..%d writers", SWBWA_HOST_MPE_THREADS);
+			if (optarg[0] < '1' || optarg[0] > '0' + SWBWA_HOST_MPE_THREADS || optarg[1])
+				swbwa_pipeline_fatal(__func__, "--sam-writers requires 1..%d writers", SWBWA_HOST_MPE_THREADS);
 			aux.sam_writers = optarg[0] - '0';
 		} else if (c == 'k') opt->min_seed_len = atoi(optarg), opt0.min_seed_len = 1;
 		else if (c == '1') no_mt_io = 1;
@@ -1507,9 +1503,7 @@ int main_mem(int argc, char *argv[])
 #if SWBWA_ENABLE_HADA
 		fprintf(stderr, "       --hadafs GROUP   use HADA for absolute index, FASTQ and -o paths\n");
 #endif
-#if !SWBWA_USE_MPI
 		fprintf(stderr, "       --sam-writers N  write plain SAM directly from the ring with 1..%d writers\n", SWBWA_HOST_MPE_THREADS);
-#endif
 		fprintf(stderr, "       -j            treat ALT contigs as part of the primary assembly (i.e. ignore <idxbase>.alt file)\n");
 		fprintf(stderr, "       -5            for split alignment, take the alignment with the smallest query (not genomic) coordinate as primary\n");
 		fprintf(stderr, "       -q            don't modify mapQ of supplementary alignments\n");
@@ -1597,7 +1591,7 @@ int main_mem(int argc, char *argv[])
 #else
 	if (swbwa_io_hada_path(index_path) || swbwa_io_hada_path(read1_path) ||
 	    swbwa_io_hada_path(read2_path) || swbwa_io_hada_path(output_path))
-		swbwa_pipeline_fatal(__func__, "hada: paths require HADA_IO=1 USE_MPI=0");
+		swbwa_pipeline_fatal(__func__, "hada: paths require HADA_IO=1");
 #endif
 	swbwa_runtime_init();
 
@@ -1774,17 +1768,8 @@ int main_mem(int argc, char *argv[])
 	if (output_path == NULL || strcmp(output_path, "-") == 0)
 		swbwa_pipeline_fatal(__func__, "MPI output requires an explicit -o FILE path");
 #endif
-#if SWBWA_ENABLE_GZIP_INPUT && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
-	int output_status = gzip_input
-	    ? swbwa_output_open_online(output_path, bwa_verbose >= 4)
-	    : swbwa_output_open(output_path, bwa_verbose >= 4);
-#elif !SWBWA_USE_MPI
-	int output_status = aux.sam_writers
-	    ? swbwa_output_open_ring(output_path, bwa_verbose >= 4, aux.sam_writers)
-	    : swbwa_output_open(output_path, bwa_verbose >= 4);
-#else
-	int output_status = swbwa_output_open(output_path, bwa_verbose >= 4);
-#endif
+	int output_status = swbwa_output_open(output_path, bwa_verbose >= 4,
+	                                      gzip_input, aux.sam_writers);
 	if (output_status != 0)
 		swbwa_pipeline_fatal(__func__, "failed to open SAM output: %s", strerror(errno));
 	if (output_path != NULL || SWBWA_USE_MPI) {

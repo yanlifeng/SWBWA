@@ -21,7 +21,7 @@ AR  = ar
 # Unified pool defaults on for cgs_cross+pool; other builds use manual.
 # OUTPUT_MODE:   split | single_unordered | single_ordered
 # GZIP_OUTPUT:   0 | 1 (.gz output; independent of GZIP_INPUT)
-# HADA_IO:       0 | 1 (enable the optional HADA client; requires USE_MPI=0)
+# HADA_IO:       0 | 1 (optional HADA client, plain files only)
 # MPI-only options:
 #   MPI_INPUT_MODE: static | dynamic
 #   MPI_EXACT_READ_INDEX: 0 | 1 (default 1: exact plain FASTQ ordinals;
@@ -69,9 +69,6 @@ $(error HADA_IO must be 0 or 1)
 endif
 ifeq ($(filter $(VALID_BOOLEAN_VALUES),$(HADA_IO)),)
 $(error HADA_IO must be 0 or 1)
-endif
-ifeq ($(HADA_IO):$(USE_MPI),1:1)
-$(error HADA_IO=1 currently supports non-MPI plain files only)
 endif
 ifneq ($(words $(GZIP_INPUT)),1)
 $(error GZIP_INPUT must be 0 or 1)

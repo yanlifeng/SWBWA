@@ -17,8 +17,8 @@ static inline int swbwa_io_hada_path(const char *path)
 }
 
 #if SWBWA_ENABLE_HADA
-/* Non-MPI, plain-file backend. Open/prepare/close run outside worker tasks.
- * Each positioned reader owns a separate HADA handle and cursor. */
+/* Plain-file backend. Open/prepare/close run outside worker tasks.
+ * Each positioned reader or writer owns a separate HADA handle and cursor. */
 FILE *swbwa_io_fopen(const char *path, const char *mode);
 int swbwa_io_set_hada_group(const char *group);
 int swbwa_io_fileno(FILE *file);

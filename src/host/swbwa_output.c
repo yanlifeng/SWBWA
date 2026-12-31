@@ -571,18 +571,18 @@ static int flush_single_unordered(void)
 }
 #endif
 
-static int output_open(const char *path, int debug_enabled, int online, int writers)
+int swbwa_output_open(const char *path, int debug_enabled, int online, int writers)
 {
     size_t path_length = path ? strlen(path) : 0;
     int gzip = path_length >= 3 && strcmp(path + path_length - 3, ".gz") == 0;
     if (writers && (writers < 1 || writers > SWBWA_HOST_MPE_THREADS ||
-                    !path_length || !strcmp(path, "-") || gzip || SWBWA_USE_MPI)) {
-        fprintf(stderr, "[E::output] ring writers require non-MPI plain SAM file output\n");
+                    !path_length || !strcmp(path, "-") || gzip)) {
+        fprintf(stderr, "[E::output] ring writers require plain SAM file output\n");
         errno = EINVAL;
         return -1;
     }
-    if (swbwa_io_hada_path(path) && (gzip || SWBWA_USE_MPI)) {
-        fprintf(stderr, "[E::output] HADA requires non-MPI plain file output\n");
+    if (swbwa_io_hada_path(path) && (gzip || !writers)) {
+        fprintf(stderr, "[E::output] HADA requires plain SAM ring output\n");
         errno = ENOTSUP;
         return -1;
     }
@@ -689,9 +689,10 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SPLIT
     output_state.name = make_split_name(path, swbwa_mpi_rank());
     if (output_state.name == NULL) goto fail;
-    output_state.fd = open(output_state.name, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    output_state.fd = swbwa_io_open(output_state.name, O_CREAT | O_WRONLY | O_TRUNC, 0666);
     if (output_state.fd < 0) goto fail;
     output_state.owns_fd = 1;
+    if (writers && swbwa_io_prepare_writes(output_state.fd, writers)) goto fail;
 #elif SWBWA_OUTPUT_SINGLE_FILE
     int local_open_failed;
     int local_open_errno;
@@ -705,9 +706,25 @@ static int output_open(const char *path, int debug_enabled, int online, int writ
     output_state.name = strdup(path);
     if (output_state.name == NULL) goto fail;
     if (swbwa_mpi_rank() == 0) open_flags |= O_TRUNC;
-    output_state.fd = open(output_state.name, open_flags, 0666);
+    if (swbwa_io_hada_path(path)) {
+        /* Open the shared object once before peers obtain independent
+         * handles. No other rank or writer may create or truncate it. */
+        int created = 0;
+        if (swbwa_mpi_is_root()) {
+            output_state.fd = swbwa_io_open(path, open_flags, 0666);
+            output_state.owns_fd = output_state.fd >= 0;
+            created = output_state.owns_fd;
+        }
+        if (mpi_check(MPI_Bcast(&created, 1, MPI_INT, 0, MPI_COMM_WORLD),
+                      "broadcast HADA creation") != 0) goto fail;
+        if (!created) { errno = EIO; goto fail; }
+        if (!swbwa_mpi_is_root()) output_state.fd = swbwa_io_open(path, O_WRONLY, 0);
+    } else {
+        output_state.fd = swbwa_io_open(path, open_flags, 0666);
+    }
     output_state.owns_fd = output_state.fd >= 0;
-    local_open_failed = output_state.fd < 0;
+    local_open_failed = output_state.fd < 0 ||
+                        (writers && swbwa_io_prepare_writes(output_state.fd, writers));
     local_open_errno = local_open_failed ? errno : 0;
     if (mpi_check(MPI_Allreduce(&local_open_failed, &any_open_failed, 1,
                                 MPI_INT, MPI_MAX, MPI_COMM_WORLD),
@@ -800,18 +817,6 @@ fail:
     return -1;
 }
 
-int swbwa_output_open(const char *path, int debug_enabled)
-{
-    return output_open(path, debug_enabled, 0, 0);
-}
-
-#if !SWBWA_USE_MPI
-int swbwa_output_open_ring(const char *path, int debug_enabled, int writers)
-{
-    if (!writers) { errno = EINVAL; return -1; }
-    return output_open(path, debug_enabled, 0, writers);
-}
-
 typedef struct {
     const unsigned char *data;
     size_t length;
@@ -852,20 +857,36 @@ static void write_sam_slice(void *arg, int lane, int workers)
     }
 }
 
-int swbwa_output_write_ring(const char *data, size_t bytes)
+int swbwa_output_write_ring(swbwa_sam_ring_t *ring)
 {
+    const char *data = ring->data;
+    size_t bytes = ring->bytes;
     int writers = output_state.ring_writers;
     if (!output_state.opened || !writers || (!data && bytes) ||
         bytes > SWBWA_CPE_FORMAT_BUFFER_BYTES || !output_state.capacity) {
         errno = EINVAL;
         return -1;
     }
-    if (bytes > INT64_MAX - output_state.submitted_bytes) { errno = EOVERFLOW; return -1; }
+    /* Reserve the entire chunk once. The lane pool may split it into
+     * smaller writes but other ranks must never interleave inside it. */
+    uint64_t offset = output_state.submitted_bytes;
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_SINGLE_FILE
+#if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    if (ring->id <= output_state.last_chunk) { errno = EINVAL; return -1; }
+    if (output_state.prefix_mode == PREFIX_PLAIN) {
+        if (prefix_wait(ring, ring->id, bytes, &offset)) return -1;
+    } else if (reserve_ordered(ring->id, bytes, &offset, 1)) return -1;
+    output_state.last_chunk = ring->id;
+#else
+    if (reserve_unordered(bytes, &offset)) return -1;
+#endif
+#endif
+    if (offset > INT64_MAX - bytes) { errno = EOVERFLOW; return -1; }
     while (bytes) {
         sam_write_task task = {0};
         task.data = (const unsigned char *)data;
         task.length = bytes < output_state.capacity ? bytes : output_state.capacity;
-        task.base = output_state.submitted_bytes;
+        task.base = offset;
         double start = output_debug_now();
         if (writers == 1) write_sam_slice(&task, 0, 1);
         else if (swbwa_host_io_workers_run(write_sam_slice, &task)) return -1;
@@ -876,6 +897,7 @@ int swbwa_output_write_ring(const char *data, size_t bytes)
             output_state.posix_write_calls += task.calls[i];
         }
         ++output_state.ring_segments;
+        offset += task.length;
         output_state.submitted_bytes += task.length;
         output_state.posix_write_bytes += task.length;
         data += task.length;
@@ -884,14 +906,8 @@ int swbwa_output_write_ring(const char *data, size_t bytes)
     ++output_state.ring_batches;
     return 0;
 }
-#endif
 
 #if SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
-int swbwa_output_open_online(const char *path, int debug_enabled)
-{
-    return output_open(path, debug_enabled, 1, 0);
-}
-
 int swbwa_output_ordered_progress_batch(void)
 {
     /* Once Reader leaves its collectives the prefix target may be the only
@@ -1213,6 +1229,18 @@ static int prefix_submit(int64_t id, uint64_t bytes, void *handle)
     return 0;
 }
 #endif
+
+int swbwa_output_publish_ring(swbwa_sam_ring_t *ring)
+{
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_MODE == SWBWA_OUTPUT_SINGLE_ORDERED
+    /* Do not wait here: the processor still owns the CPE runtime lock. */
+    if (output_state.prefix_mode == PREFIX_PLAIN)
+        return prefix_submit(ring->id, ring->bytes, ring);
+#else
+    (void)ring;
+#endif
+    return 0;
+}
 
 int swbwa_output_publish_prepared_chunk(int64_t id, int reads, void *handle)
 {
@@ -1574,40 +1602,39 @@ static void print_output_debug_report_body(void)
         output_state.reservation_calls, 6);
 #endif
 
-    fprintf(stderr,
+    if (!output_state.ring_writers) {
+        fprintf(stderr,
             "\n"
             "  POSIX positioned writes\n"
             "    pwrite system calls                          %12" PRIu64 "\n"
             "    pwrite system-call bytes                     %12" PRIu64 "\n",
             output_state.pwrite_calls,
             output_state.pwrite_bytes);
-    print_output_debug_time(
-        "POSIX pwrite system calls",
-        output_state.pwrite_seconds,
-        output_state.pwrite_calls, 4);
-    print_output_debug_rate(
-        "pwrite bytes / summed syscall time",
-        output_state.pwrite_bytes,
-        output_state.pwrite_seconds, 4);
-#else
-    fprintf(stderr,
-            "\n"
-            "  %s file writes\n"
-            "    write system calls                           %12" PRIu64 "\n"
-            "    write system-call bytes                      %12" PRIu64 "\n",
-            swbwa_io_hada_path(output_state.name) ? "HADA API" : "POSIX",
-            output_state.posix_write_calls,
-            output_state.posix_write_bytes);
-    print_output_debug_time(
-        output_state.ring_writers ? "SAM ring write wall" :
-        swbwa_io_hada_path(output_state.name) ? "HADA write API calls" : "POSIX write system calls",
-        output_state.posix_write_seconds,
-        output_state.ring_writers ? output_state.ring_segments : output_state.posix_write_calls, 4);
-    print_output_debug_rate(
-        output_state.ring_writers ? "write bytes / ring wall time" : "write bytes / summed syscall time",
-        output_state.posix_write_bytes,
-        output_state.posix_write_seconds, 4);
+        print_output_debug_time("POSIX pwrite system calls", output_state.pwrite_seconds,
+                                output_state.pwrite_calls, 4);
+        print_output_debug_rate("pwrite bytes / summed syscall time", output_state.pwrite_bytes,
+                                output_state.pwrite_seconds, 4);
+    } else
 #endif
+    {
+        fprintf(stderr,
+                "\n"
+                "  %s file writes\n"
+                "    write system calls                           %12" PRIu64 "\n"
+                "    write system-call bytes                      %12" PRIu64 "\n",
+                swbwa_io_hada_path(output_state.name) ? "HADA API" : "POSIX",
+                output_state.posix_write_calls,
+                output_state.posix_write_bytes);
+        print_output_debug_time(
+            output_state.ring_writers ? "SAM ring write wall" :
+            swbwa_io_hada_path(output_state.name) ? "HADA write API calls" : "POSIX write system calls",
+            output_state.posix_write_seconds,
+            output_state.ring_writers ? output_state.ring_segments : output_state.posix_write_calls, 4);
+        print_output_debug_rate(
+            output_state.ring_writers ? "write bytes / ring wall time" : "write bytes / summed syscall time",
+            output_state.posix_write_bytes,
+            output_state.posix_write_seconds, 4);
+    }
 #if SWBWA_ENABLE_GZIP_OUTPUT
     if (output_state.gzip) {
         fprintf(stderr, "    Parallel syscall times are worker sums, not wall time.\n");
@@ -1747,6 +1774,29 @@ int swbwa_output_finish(void)
         if (result != 0) status = -1;
     }
 
+#if SWBWA_USE_MPI && SWBWA_OUTPUT_SINGLE_FILE && SWBWA_ENABLE_HADA
+    if (swbwa_io_hada_path(output_state.name)) {
+        /* Check the visible size only after every lane on every rank closed. */
+        uint64_t total = 0;
+        int failed = status != 0;
+        if (mpi_check(MPI_Allreduce(&output_state.submitted_bytes, &total, 1,
+                                   MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD),
+                      "sum HADA file bytes") != 0) failed = 1;
+        if (swbwa_mpi_is_root()) {
+            struct stat st;
+            if (swbwa_io_stat(output_state.name, &st) || (uint64_t)st.st_size != total) {
+                fprintf(stderr, "[E::output] HADA size check failed (expected %" PRIu64 " bytes)\n", total);
+                failed = 1;
+            }
+        }
+        int any_failed;
+        if (mpi_check(MPI_Allreduce(&failed, &any_failed, 1, MPI_INT, MPI_MAX,
+                                    MPI_COMM_WORLD), "validate HADA close") != 0 || any_failed) {
+            errno = EIO;
+            status = -1;
+        }
+    }
+#endif
     /* No further writes or reservations may use the released file/window. */
     output_state.opened = 0;
     output_state.finished = 1;

@@ -613,7 +613,7 @@ done:
 static int scan_pair_batches(const char *r1, const char *r2, int64_t target,
                              int64_t **bytes, int64_t **records)
 {
-    FILE *a = fopen(r1, "rb"), *b = fopen(r2, "rb");
+    FILE *a = swbwa_io_fopen(r1, "rb"), *b = swbwa_io_fopen(r2, "rb");
     swbwa_fastq_record_buffer_t buf = {0};
     int count = 0, capacity = 0, result = -1, eof = 0;
     int64_t n = 0, pos = 0, bases = 0;
@@ -1136,7 +1136,7 @@ int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
 
         if (status == 0) {
             boundaries = calloc((size_t)mpi_size + 1, sizeof(*boundaries));
-            if (!exact) file = fopen(read1_path, "rb");
+            if (!exact) file = swbwa_io_fopen(read1_path, "rb");
             if (boundaries == NULL || (!exact && file == NULL)) {
                 fprintf(stderr, "[E::MPI input] cannot prepare FASTQ boundaries: %s\n",
                         strerror(errno));
@@ -1179,7 +1179,7 @@ int swbwa_mpi_fastq_range(const char *read1_path, const char *read2_path,
     if (MPI_Bcast(boundaries, mpi_size + 1, MPI_INT64_T, 0, MPI_COMM_WORLD) != MPI_SUCCESS)
         status = -1;
     if (status == 0 && exact) {
-        FILE *file = fopen(read1_path, "rb");
+        FILE *file = swbwa_io_fopen(read1_path, "rb");
         record_offsets = malloc(((size_t)mpi_size + 1) * sizeof(*record_offsets));
         if (!record_offsets) swbwa_mpi_abort("cannot allocate FASTQ record-offset table");
         status = distributed_record_offsets(file, read1_path, boundaries, mpi_size, record_offsets);
@@ -1579,7 +1579,7 @@ int swbwa_mpi_fastq_scheduler_open(const char *read1_path,
                 chunk_scheduler.body_chunk_count + medium_chunk_count +
                 fine_chunk_count;
         }
-        chunk_scheduler.boundary_file = fopen(read1_path, "rb");
+        chunk_scheduler.boundary_file = swbwa_io_fopen(read1_path, "rb");
         local_status = chunk_scheduler.boundary_file == NULL;
     } else {
         local_status = 0;

@@ -171,15 +171,16 @@ extern "C" {
     void mem_process_seqs(const mem_opt_t *opt, const bwt_t *bwt, const bntseq_t *bns, const uint8_t *pac, int64_t n_processed, int n, bseq1_t *seqs, const mem_pestat_t *pes0);
 
     struct swbwa_pe_block;
+    struct swbwa_sam_ring;
     void swbwa_format_pe_block(struct swbwa_pe_block *block, char *r1, char *r2, long long size);
     int64_t swbwa_index_plain_block(char *r1, long long size, swbwa_fastq_partition_t *parts);
     void mem_process_seqs_merge2(const mem_opt_t *opt, const bwt_t *bwt, const bntseq_t *bns, const uint8_t *pac, int64_t n_processed, int *n2, bseq1_t **seqs,
                              char* block_buffer, char* block_buffer2, long long block_size, long long block_size2, const mem_pestat_t *pes0,
                              int **sam_lengths_out,
-                             const swbwa_fastq_partition_t *partitions, size_t *packed_bytes_out,
+                             const swbwa_fastq_partition_t *partitions, struct swbwa_sam_ring *ring,
                              const struct swbwa_pe_block *formatted);
     /* sam_lengths_out: optional, caller-owned. partitions: borrowed until return.
-     * packed_bytes_out requests contiguous, non-NUL SAM slices for this batch. */
+     * ring requests contiguous, non-NUL SAM slices for this batch. */
 	/**
 	 * Find the aligned regions for one query sequence
 	 *
